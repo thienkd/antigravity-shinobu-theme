@@ -1714,12 +1714,12 @@
       }
 
       ${bubbleComposerHeaderBg ? `
-      .surface-composer > :first-child:not(.surface-composer-card):not(.agy-shinobu-npc-wrap):not(.agy-chibi-hitbox):not(#agy-token-context-bar):not(#agy-yoriichi-msg-echo):not(agy-chibi-aura):not(.agy-chibi-live2d-overlay):not(agy-hashira-squad) {
+      .surface-composer > :not(.surface-composer-card):not(.pointer-events-none):not(.absolute):not([data-testid="holiday-snow-overlay"]):not(.agy-shinobu-npc-wrap):not(.agy-chibi-hitbox):not(#agy-token-context-bar):not(#agy-yoriichi-msg-echo):not(agy-chibi-aura):not(.agy-chibi-live2d-overlay):not(agy-hashira-squad):has(~ .surface-composer-card) {
         background: ${bubbleComposerHeaderBg} !important;
         border-radius: 14.5px 14.5px 0 0 !important;
         padding: 4px 8px !important;
       }
-      .surface-composer:has(> :first-child:not(.surface-composer-card):not(.agy-shinobu-npc-wrap):not(.agy-chibi-hitbox):not(#agy-token-context-bar):not(#agy-yoriichi-msg-echo):not(agy-chibi-aura):not(.agy-chibi-live2d-overlay):not(agy-hashira-squad)) .surface-composer-card {
+      .surface-composer:has(> :not(.surface-composer-card):not(.pointer-events-none):not(.absolute):not([data-testid="holiday-snow-overlay"]):not(.agy-shinobu-npc-wrap):not(.agy-chibi-hitbox):not(#agy-token-context-bar):not(#agy-yoriichi-msg-echo):not(agy-chibi-aura):not(.agy-chibi-live2d-overlay):not(agy-hashira-squad) ~ .surface-composer-card) .surface-composer-card {
         border-radius: 0 0 14.5px 14.5px !important;
       }
       ` : ''}
