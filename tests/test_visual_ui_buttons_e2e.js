@@ -822,6 +822,10 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       await cdp.send('Runtime.enable');
       await cdp.send('DOM.enable');
       await cdp.send('Log.enable');
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }]
+      });
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
 
       cdp.on('Runtime.exceptionThrown', (params) => {
         const d = params.exceptionDetails || {};
@@ -1237,7 +1241,17 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: nearLeftOfFaceX, y: faceLevelY });
       await sleep(220);
       lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
-      assert.equal(lookNearLeft.meshActive, true, 'Lưới biến dạng 2.5D LiveChibi (meshActive) phải giải mã SVG và kích hoạt thực tế trên canvas');
+      let meshDiag = '';
+      if (!lookNearLeft.meshActive) {
+        meshDiag = ' ' + JSON.stringify(await cdp.eval(`({
+          reducedMotion: Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches),
+          fxFocusPaused: Boolean(window.__AGY_SHINOBU_RT__ && window.__AGY_SHINOBU_RT__.fxFocusPaused),
+          fxPaused: Boolean(window.__AGY_SHINOBU_RT__ && window.__AGY_SHINOBU_RT__.fxPaused),
+          hidden: Boolean(document.hidden),
+          frameCount: window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState().frameCount
+        })`));
+      }
+      assert.equal(lookNearLeft.meshActive, true, 'Lưới biến dạng 2.5D LiveChibi (meshActive) phải giải mã SVG và kích hoạt thực tế trên canvas' + meshDiag);
       assert.equal(
         await cdp.eval(`document.querySelector('.surface-composer')?.getAttribute('data-chibi-live2d-mesh')`),
         '1',
