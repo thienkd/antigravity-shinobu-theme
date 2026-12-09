@@ -33,6 +33,153 @@ const {
 } = require('./persona_hint_sync');
 
 const SAFE_CID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
+const OBSERVER_ONLY_HOOK_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostInvocation', 'Stop']);
+
+function resolveHookActivityPath() {
+  if (process.env.AGY_HOOK_STATE_PATH) {
+    return path.resolve(process.env.AGY_HOOK_STATE_PATH);
+  }
+  if (process.env.AGY_CONFIG_PATH) {
+    return path.join(path.dirname(path.resolve(process.env.AGY_CONFIG_PATH)), 'hook_activity_state.json');
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'hook_activity_state.json');
+}
+
+function classifyHookToolPhase(rawToolName) {
+  const tool = typeof rawToolName === 'string' && /^[\w.:/-]{1,160}$/.test(rawToolName)
+    ? rawToolName.toLowerCase().replace(/^(?:client:|mcp:[^:]+:|default_api:|cortex_step_type_)+/, '')
+    : '';
+  if (!tool) return { tool: '', workPhase: 'thinking' };
+  if (/write|edit|patch|^(?:replace_file_content|multi_replace_file_content|create_file|delete_files?)$/.test(tool)) {
+    return { tool, workPhase: 'coding' };
+  }
+  if (/^(?:exec|run_|command_|shell|terminal|send_command_input$)/.test(tool)) {
+    return { tool, workPhase: 'wrench' };
+  }
+  if (/^(?:view_file$|read_|list_|view_code_item$|lookup_skills$|get_skill_resources$|quick_outline$|open_(?:url|page))|browse|webfetch/.test(tool)) {
+    return { tool, workPhase: 'reading' };
+  }
+  if (/search|grep|find|glob|query|^call_mcp_tool$/.test(tool)) {
+    return { tool, workPhase: 'searching' };
+  }
+  return { tool, workPhase: 'thinking' };
+}
+
+function isHookPayloadFailed(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const exitCode = payload.exitCode ?? payload.exitStatus ?? (payload.toolResult && payload.toolResult.exitCode);
+  return Boolean(
+    payload.error ||
+    (payload.toolResult && payload.toolResult.error) ||
+    payload.canceled === true ||
+    payload.cancelled === true ||
+    (exitCode != null && exitCode !== '' && Number.isFinite(Number(exitCode)) && Number(exitCode) !== 0)
+  );
+}
+
+function recordHookActivityState(input, cid) {
+  if (process.env.AGY_SKIP_HOOK_ACTIVITY === '1') return;
+  if (!input || typeof input !== 'object' || !cid) return;
+  const event = typeof input.hookEventName === 'string' ? input.hookEventName.trim() : 'PreInvocation';
+  if (!['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation', 'Stop'].includes(event)) {
+    return;
+  }
+  try {
+    const activityPath = resolveHookActivityPath();
+    let doc = { updatedAt: 0, byCid: {} };
+    if (isSafeLocalRegularFile(activityPath)) {
+      try {
+        const parsed = stripProtoKeys(JSON.parse(fs.readFileSync(activityPath, 'utf8').replace(/^\uFEFF/, '')));
+        if (parsed && typeof parsed === 'object' && parsed.byCid && typeof parsed.byCid === 'object') {
+          doc = parsed;
+        }
+      } catch (_) {}
+    }
+    const now = Date.now();
+    const byCid = Object.create(null);
+    for (const [k, v] of Object.entries(doc.byCid || {})) {
+      if (SAFE_CID_RE.test(k) && v && typeof v === 'object' && Number.isFinite(v.updatedAt) && now - v.updatedAt < 3600000) {
+        byCid[k] = v;
+      }
+    }
+    const old = byCid[cid] && typeof byCid[cid] === 'object' ? byCid[cid] : {};
+    const rawTool = input.toolCall && typeof input.toolCall.name === 'string' ? input.toolCall.name : '';
+    const classified = classifyHookToolPhase(rawTool);
+    const tool = classified.tool || (event === 'PreToolUse' ? '' : (old.tool || ''));
+    const workPhase = classified.tool ? classified.workPhase : ((event !== 'PreToolUse' && old.workPhase) || 'thinking');
+    const failed = isHookPayloadFailed(input);
+    const stopReason = String(input.terminationReason || '').toUpperCase().replace(/^EXECUTOR_TERMINATION_REASON_/, '');
+
+    let nextEntry;
+    if (event === 'PreInvocation') {
+      nextEntry = {
+        conversationId: cid,
+        event,
+        workPhase: old.turnStartedAt ? (old.workPhase || 'thinking') : 'thinking',
+        tool: old.turnStartedAt ? (old.tool || '') : '',
+        turnStartedAt: old.turnStartedAt || now,
+        turnToolCount: old.turnStartedAt ? (Number(old.turnToolCount) || 0) : 0,
+        errorUntil: old.errorUntil > now ? old.errorUntil : 0,
+        recoveryUntil: old.recoveryUntil > now ? old.recoveryUntil : 0,
+        reward: '',
+        updatedAt: now
+      };
+    } else if (event === 'PreToolUse') {
+      nextEntry = {
+        conversationId: cid,
+        event,
+        workPhase,
+        tool: classified.tool,
+        turnStartedAt: old.turnStartedAt || now,
+        turnToolCount: (Number(old.turnToolCount) || 0) + 1,
+        errorUntil: old.errorUntil > now ? old.errorUntil : 0,
+        recoveryUntil: old.recoveryUntil > now ? old.recoveryUntil : 0,
+        reward: '',
+        updatedAt: now
+      };
+    } else if (event === 'PostToolUse' || event === 'PostInvocation') {
+      nextEntry = {
+        conversationId: cid,
+        event,
+        workPhase,
+        tool,
+        turnStartedAt: old.turnStartedAt || now,
+        turnToolCount: (Number(old.turnToolCount) || 0) + (event === 'PostToolUse' ? 1 : 0),
+        errorUntil: failed ? (now + 3200) : (old.errorUntil > now ? old.errorUntil : 0),
+        recoveryUntil: failed ? (now + 8200) : (old.recoveryUntil > now ? old.recoveryUntil : 0),
+        reward: '',
+        updatedAt: now
+      };
+    } else if (event === 'Stop') {
+      const isErrStop = failed || /ERROR|CANCEL|FAIL|^MAX_|TERMINAL_CUSTOM_HOOK/.test(stopReason);
+      const tTools = Number(old.turnToolCount) || 0;
+      const tStart = Number(old.turnStartedAt) || now;
+      const reward = isErrStop
+        ? 'error'
+        : (tTools >= 4 ? 'spin' : (now - tStart >= 20000 ? 'proud' : 'done'));
+      nextEntry = {
+        conversationId: cid,
+        event,
+        workPhase: 'idle',
+        tool: '',
+        turnStartedAt: 0,
+        turnToolCount: 0,
+        errorUntil: isErrStop ? (now + 3200) : 0,
+        recoveryUntil: 0,
+        reward,
+        updatedAt: now
+      };
+    }
+    if (nextEntry) {
+      byCid[cid] = nextEntry;
+      // Keep at most 24 freshest entries
+      const keys = Object.keys(byCid).sort((a, b) => (byCid[b].updatedAt || 0) - (byCid[a].updatedAt || 0)).slice(0, 24);
+      const compactByCid = Object.create(null);
+      for (const k of keys) compactByCid[k] = byCid[k];
+      writeFileAtomicSync(activityPath, JSON.stringify({ updatedAt: now, byCid: compactByCid }), 0o600);
+    }
+  } catch (_) {}
+}
 
 const CODE_ROOT = process.env.PLUGIN_ROOT
   ? path.resolve(process.env.PLUGIN_ROOT)
@@ -667,9 +814,18 @@ async function main() {
       return;
     }
 
+    const hookEventName = typeof input.hookEventName === 'string' ? input.hookEventName.trim() : '';
     const stateDir = resolveStateDir();
     const stateFile = path.join(stateDir, `${rawCid}.json`);
     const prevState = readConversationState(stateFile);
+
+    if (OBSERVER_ONLY_HOOK_EVENTS.has(hookEventName)) {
+      if (!(prevState && prevState.isSubagent === true)) {
+        recordHookActivityState(input, rawCid);
+      }
+      process.stdout.write('{}\n');
+      return;
+    }
 
     // 1. Subagent bypass (re-evaluates if previous turn was `kindResolved === false` due to 0-byte initial transcript)
     if (prevState && prevState.isSubagent === true) {
@@ -692,6 +848,8 @@ async function main() {
         return;
       }
     }
+
+    recordHookActivityState(input, rawCid);
 
     const registry = loadPersonasRegistry();
     if (!registry) {

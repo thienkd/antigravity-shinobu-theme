@@ -2207,5 +2207,167 @@ rl.on('line', (line) => {
             await ctx.cleanup();
             try { fs.rmSync(mockCliDir, { recursive: true, force: true }); } catch (_) {}
         });
+
+        it('F25-T1-01 [v3.7]: SQLite protobuf contextLimit, Quota signals, 4-bucket/compaction, custom-quotes & update endpoints', async () => {
+            // 1. Unit tests cho helpers mới trong theme_daemon.js (tách trước acquirePidLock)
+            let rawSrc = fs.readFileSync(DAEMON_SRC_PATH, 'utf8').replace(/^#![^\r\n]*\r?\n/, '');
+            const bootMarkerIdx = rawSrc.lastIndexOf('acquirePidLock();');
+            assert.ok(bootMarkerIdx > 0);
+            const libSrc =
+                rawSrc.slice(0, bootMarkerIdx) +
+                '\nmodule.exports = { decodeExecutorContextLimit, resolveEffectiveContextLimit, parseQuotaPayload, computeQuotaSignals, parseCustomQuotesObject, compareSemver, isValidReleaseHtmlUrl };\n';
+            const sandboxMod = { exports: {} };
+            const fn = vm.runInThisContext(`(function(require, module, exports, __filename, __dirname) {\n${libSrc}\n})`, {
+                filename: DAEMON_SRC_PATH,
+            });
+            fn(require, sandboxMod, sandboxMod.exports, DAEMON_SRC_PATH, path.dirname(DAEMON_SRC_PATH));
+            const h = sandboxMod.exports;
+
+            const encodeVarint = (n) => {
+                const bytes = [];
+                let v = Number(n);
+                while (v >= 0x80) {
+                    bytes.push((v & 0x7f) | 0x80);
+                    v = Math.floor(v / 128);
+                }
+                bytes.push(v & 0x7f);
+                return Buffer.from(bytes);
+            };
+            const encodeFieldLen = (fieldNum, inner) => Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(inner.length), inner]);
+            const encodeFieldVarint = (fieldNum, val) => Buffer.concat([encodeVarint(fieldNum << 3), encodeVarint(val)]);
+            const protoSample = encodeFieldLen(10, encodeFieldLen(2, encodeFieldVarint(5, 512000)));
+            assert.equal(h.decodeExecutorContextLimit(protoSample), 512000);
+            assert.equal(h.decodeExecutorContextLimit(Buffer.from([0xff, 0xff])), 0);
+            assert.equal(h.resolveEffectiveContextLimit(0, 'gemini-4-neon'), 512000);
+            assert.equal(h.resolveEffectiveContextLimit(0, 'claude-sonnet-4'), 256000);
+
+            const q1 = h.parseQuotaPayload({
+                status: 'SUCCESS',
+                command: {
+                    name: 'usage',
+                    data: {
+                        groups: [{ buckets: [{ id: 'gemini-5h', remaining_fraction: 0.18, reset_time: '2026-12-10T00:00:00Z' }] }],
+                    },
+                },
+            });
+            assert.equal(q1.available, true);
+            assert.equal(h.computeQuotaSignals({}, q1.windows).low, true);
+            assert.equal(h.computeQuotaSignals(q1.windows, { gemini5h: { fraction: 1.0, resetTime: null } }).reset, true);
+
+            const cq = h.parseCustomQuotesObject({
+                ambient: ['Chào anh!\nDòng mới', 'Chào anh!\nDòng mới'],
+                __proto__: { polluted: true },
+                states: { working: ['Đang phân tích code'], 'bad-key!': ['drop'] },
+            });
+            assert.deepEqual(cq.ambient, ['Chào anh! Dòng mới']);
+            assert.deepEqual(cq.states.working, ['Đang phân tích code']);
+            assert.equal(Object.prototype.polluted, undefined);
+
+            assert.equal(h.compareSemver('3.7.0', '3.6.0'), 1);
+            assert.equal(h.compareSemver('3.7.0-beta.1', '3.7.0'), -1);
+            assert.equal(
+                h.isValidReleaseHtmlUrl('https://github.com/thienkd/antigravity-shinobu-theme/releases/tag/v3.8.0', '3.8.0'),
+                true
+            );
+            assert.equal(h.isValidReleaseHtmlUrl('https://evil.example/v3.8.0', '3.8.0'), false);
+
+            // 2. End-to-end daemon HTTP routes & 4-bucket/compaction tracking
+            const tmpExtras = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v37-extras-'));
+            const quotesFile = path.join(tmpExtras, 'custom-quotes.json');
+            const updateCacheFile = path.join(tmpExtras, 'update_cache.json');
+            fs.writeFileSync(quotesFile, JSON.stringify({ ambient: ['Hơi thở Côn Trùng sẵn sàng!'] }), 'utf8');
+            fs.writeFileSync(
+                updateCacheFile,
+                JSON.stringify({
+                    checkedAt: Date.now(),
+                    latestVersion: '9.9.0',
+                    releaseUrl: 'https://github.com/thienkd/antigravity-shinobu-theme/releases/tag/v9.9.0',
+                    dismissedVersion: '',
+                }),
+                'utf8'
+            );
+
+            const ctx = await startIsolatedDaemon({
+                extraEnv: {
+                    AGY_CUSTOM_QUOTES_PATH: quotesFile,
+                    AGY_UPDATE_CACHE_PATH: updateCacheFile,
+                    AGY_DISABLE_QUOTA_POLL: '1',
+                },
+            });
+            await waitForInitialAttach(ctx, 'target-main');
+
+            const cid = '22222222-2222-4222-8222-222222222222';
+            ctx.writeTranscript(cid, [
+                { step_index: 1, type: 'USER_INPUT', status: 'DONE', input_tokens: 1500, cache_read_tokens: 500, content: 'Xin chào' },
+                { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 4500, cache_read_tokens: 1200, output_tokens: 320, model: 'gemini-4-neon' },
+                { step_index: 3, type: 'TOOL_RESULT', status: 'DONE', input_tokens: 2000, cache_read_tokens: 800, content: 'ok' },
+                { step_index: 4, type: 'CHECKPOINT', status: 'DONE', input_tokens: 1200, cache_read_tokens: 400 },
+                { step_index: 5, type: 'USER_INPUT', status: 'DONE', content: 'Kiểm tra tiếp sau khi nén phiên' },
+                { step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 1800, cache_read_tokens: 400, output_tokens: 420, model: 'gemini-4-neon' },
+            ]);
+
+            const telRes = await rawHttpRequest({
+                port: ctx.assetPort,
+                path: `/__telemetry?cid=${cid}`,
+                headers: { 'X-Agy-Token': ctx.token },
+            });
+            assert.equal(telRes.status, 200);
+            const snap = telRes.json();
+            assert.equal(snap.contextLimit, 512000);
+            assert.ok(snap.contextBuckets && snap.contextBuckets.system > 0 && snap.contextBuckets.messages > 0 && snap.contextBuckets.replies > 0);
+            assert.equal(snap.compactionCount, 1);
+            assert.ok(snap.compactionSavedTokens > 0);
+
+            // Auth guard 403 vs 200
+            for (const route of ['/__custom_quotes', '/__update_status']) {
+                const unauth = await rawHttpRequest({ port: ctx.assetPort, path: route });
+                assert.equal(unauth.status, 403);
+            }
+            const cqRes = await rawHttpRequest({
+                port: ctx.assetPort,
+                path: '/__custom_quotes',
+                headers: { 'X-Agy-Token': ctx.token },
+            });
+            assert.equal(cqRes.status, 200);
+            assert.deepEqual(cqRes.json().quotes.ambient, ['Hơi thở Côn Trùng sẵn sàng!']);
+
+            const upd1 = await rawHttpRequest({
+                port: ctx.assetPort,
+                path: '/__update_status',
+                headers: { 'X-Agy-Token': ctx.token },
+            });
+            assert.equal(upd1.status, 200);
+            assert.equal(upd1.json().updateAvailable, true);
+            assert.equal(upd1.json().latestVersion, '9.9.0');
+
+            const disRes = await rawHttpRequest({
+                port: ctx.assetPort,
+                method: 'POST',
+                path: '/__update_dismiss',
+                headers: { 'X-Agy-Token': ctx.token, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version: '9.9.0' }),
+            });
+            assert.equal(disRes.status, 200);
+            assert.equal(disRes.json().ok, true);
+
+            const upd2 = await rawHttpRequest({
+                port: ctx.assetPort,
+                path: '/__update_status',
+                headers: { 'X-Agy-Token': ctx.token },
+            });
+            assert.equal(upd2.json().updateAvailable, false);
+
+            const qRefRes = await rawHttpRequest({
+                port: ctx.assetPort,
+                method: 'POST',
+                path: '/__quota_refresh',
+                headers: { 'X-Agy-Token': ctx.token },
+            });
+            assert.equal(qRefRes.status, 200);
+            assert.equal(qRefRes.json().ok, true);
+
+            await ctx.cleanup();
+            try { fs.rmSync(tmpExtras, { recursive: true, force: true }); } catch (_) {}
+        });
     });
 });

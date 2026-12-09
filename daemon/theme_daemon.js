@@ -13,10 +13,22 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const os = require('os');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
+
+let sqliteDatabaseSyncCtor;
+function getSqliteDatabaseSync() {
+    if (sqliteDatabaseSyncCtor !== undefined) return sqliteDatabaseSyncCtor;
+    try {
+        sqliteDatabaseSyncCtor = require('node:sqlite').DatabaseSync || null;
+    } catch (_) {
+        sqliteDatabaseSyncCtor = null;
+    }
+    return sqliteDatabaseSyncCtor;
+}
 
 if (typeof globalThis.WebSocket !== 'function') {
     console.error(
@@ -621,6 +633,13 @@ function createParentTracker(cid) {
         knownSubagents: new Map(),
         workStateItems: [],
         workflowSeq: 0,
+        bucketRaw: { messages: 0, replies: 0, tools: 0, system: 0 },
+        compactionCount: 0,
+        compactionSavedTokens: 0,
+        pendingCheckpointCtx: -1,
+        lastMeasuredPromptCtx: 0,
+        lastHookMtimeMs: 0,
+        lastQuotaSeq: 0,
     };
 }
 
@@ -1310,18 +1329,51 @@ function applyStepSignals(tracker, step, isLiveDelta) {
     const cTok = Number(step.cache_read_tokens) || 0;
     const outTok = Number(step.output_tokens) || 0;
     const ctxSum = inTok + cTok;
+    const stepTextLen = typeof step.content === 'string' ? step.content.length : 0;
+    const stepEst = 6 + Math.ceil(stepTextLen / 3.7);
+
+    if (stepType === 'USER_INPUT') {
+        tracker.bucketRaw.messages += stepEst;
+    } else if (stepType === 'PLANNER_RESPONSE') {
+        tracker.bucketRaw.replies += outTok > 0 ? outTok : stepEst;
+    } else if (stepType === 'GENERIC' || /^TOOL_(?:RESULT|OUTPUT|RESPONSE)$/.test(stepType)) {
+        tracker.bucketRaw.tools += stepEst;
+    } else if (stepType === 'SYSTEM_MESSAGE' || step.source === 'SYSTEM') {
+        tracker.bucketRaw.system += stepEst;
+    }
 
     if (stepType === 'CHECKPOINT') {
+        const prevTotal = tracker.lastMeasuredPromptCtx || tracker.contextTokens || 0;
+        if (ctxSum > 0 && prevTotal > ctxSum) {
+            tracker.compactionSavedTokens += Math.max(0, prevTotal - ctxSum);
+        } else if (prevTotal > 0) {
+            tracker.pendingCheckpointCtx = prevTotal;
+        }
+        tracker.compactionCount++;
+        tracker.bucketRaw = { messages: 0, replies: 0, tools: 0, system: ctxSum > 0 ? ctxSum : 10000 };
         if (ctxSum > 0) {
             tracker.inputTokens = inTok;
             tracker.cacheReadTokens = cTok;
             tracker.contextTokens = ctxSum;
             tracker.prevTurnContextTokens = ctxSum;
+            tracker.lastMeasuredPromptCtx = ctxSum;
             tracker.awaitingPostCheckpointBaseline = false;
         } else {
             tracker.awaitingPostCheckpointBaseline = true;
         }
     } else if (ctxSum > 0) {
+        if (tracker.pendingCheckpointCtx > 0) {
+            tracker.compactionSavedTokens += Math.max(0, tracker.pendingCheckpointCtx - ctxSum);
+            tracker.pendingCheckpointCtx = -1;
+        } else if (
+            tracker.lastMeasuredPromptCtx > 0 &&
+            (tracker.lastMeasuredPromptCtx - ctxSum) > Math.max(5000, tracker.lastMeasuredPromptCtx * 0.12)
+        ) {
+            tracker.compactionCount++;
+            tracker.compactionSavedTokens += Math.max(0, tracker.lastMeasuredPromptCtx - ctxSum);
+            tracker.bucketRaw = { messages: 0, replies: 0, tools: 0, system: ctxSum };
+        }
+        tracker.lastMeasuredPromptCtx = ctxSum;
         if (
             tracker.prevTurnContextTokens === 0 ||
             tracker.awaitingPostCheckpointBaseline ||
@@ -2148,6 +2200,15 @@ function getConversationSnapshot(rawCid) {
         ? tracker.contextTokens
         : (st.size > 0 ? Math.round(st.size / 4.2) : 0);
 
+    const dbMeta = readConversationDbMeta(cid);
+    const resolvedModelName = tracker.modelName || dbMeta.model || '';
+    const contextLimit = resolveEffectiveContextLimit(dbMeta.limit, resolvedModelName);
+    const contextBuckets = buildNormalizedBuckets(tracker, effectiveCtx);
+    const hookActivity = readHookActivityForCid(cid);
+    const quotaSnap = getQuotaSnapshotPayload();
+    if (hookActivity.mtimeMs) tracker.lastHookMtimeMs = hookActivity.mtimeMs;
+    tracker.lastQuotaSeq = quotaState.seq;
+
     const turnContextDelta = tracker.prevTurnContextTokens > 0
         ? Math.max(0, effectiveCtx - tracker.prevTurnContextTokens)
         : 0;
@@ -2161,6 +2222,10 @@ function getConversationSnapshot(rawCid) {
         ok: true,
         cid,
         contextTokens: effectiveCtx,
+        contextLimit,
+        contextBuckets,
+        compactionCount: tracker.compactionCount || 0,
+        compactionSavedTokens: tracker.compactionSavedTokens || 0,
         inputTokens: tracker.inputTokens,
         uncachedInputTokens: tracker.inputTokens,
         cacheReadTokens: tracker.cacheReadTokens,
@@ -2177,13 +2242,18 @@ function getConversationSnapshot(rawCid) {
         latestStepIndex: tracker.latestStepIndex,
         latestStatus: tracker.latestStatus,
         lastStepType: tracker.lastStepType,
-        modelName: tracker.modelName,
+        modelName: resolvedModelName,
         isWorking: tracker.isWorking,
         turnFinishedSeq: tracker.turnFinishedSeq,
         crisisState: tracker.crisisState,
         justSlashedBug: tracker.justSlashedBug,
         slashSeq: tracker.slashSeq,
         slashReason: tracker.slashReason,
+        hookWorkPhase: hookActivity.hookWorkPhase,
+        hookTool: hookActivity.hookTool,
+        hookReward: hookActivity.hookReward,
+        hookRecovering: hookActivity.hookRecovering,
+        quota: quotaSnap,
         activeSubagents,
         recentCompletedSubagents,
         workStateItems: tracker.workStateItems.slice(-12),
@@ -2199,6 +2269,20 @@ function hasConversationActivity(cid, lastPushedRev = -1) {
 
     if (tracker && lastPushedRev >= 0 && tracker.rev !== lastPushedRev) {
         return true;
+    }
+
+    if (tracker && tracker.lastQuotaSeq !== quotaState.seq) {
+        return true;
+    }
+
+    const hookPath = resolveHookActivityPathSafe();
+    if (hookPath && tracker) {
+        try {
+            const hst = fs.statSync(hookPath);
+            if (hst.mtimeMs !== tracker.lastHookMtimeMs) {
+                return true;
+            }
+        } catch (_) {}
     }
 
     try {
@@ -2236,6 +2320,786 @@ function hasConversationActivity(cid, lastPushedRev = -1) {
     }
 
     return false;
+}
+
+/* ==========================================================================
+ * v3.7 AGY 2.39 SQLITE CONTEXT, QUOTA CLI, HOOK OBSERVER, CUSTOM QUOTES & UPDATES
+ * ========================================================================== */
+
+const QUOTA_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+const QUOTA_SNAPSHOT_MAX_AGE_MS = 20 * 60 * 1000;
+const UPDATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const GITHUB_REPO_SLUG = 'thienkd/antigravity-shinobu-theme';
+
+const QUOTA_CHILD_ENV_KEYS = new Set([
+    'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH',
+    'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'WINDIR', 'PROGRAMDATA',
+    'TMPDIR', 'TMP', 'TEMP',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+    'LANG', 'LANGUAGE', 'LC_ALL', 'TZ',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+]);
+
+const QUOTA_BUCKET_KEY_MAP = Object.freeze({
+    'gemini-weekly': 'geminiWeekly',
+    'gemini-5h': 'gemini5h',
+    '3p-weekly': 'claudeWeekly',
+    '3p-5h': 'claude5h',
+});
+
+const conversationDbMetaCache = new Map();
+let customQuotesCache = { sig: '', data: { states: {}, ambient: [], languages: {} } };
+let hookActivityCache = { sig: '', data: null };
+let quotaPendingPromise = null;
+const quotaState = {
+    available: false,
+    windows: {},
+    previousWindows: {},
+    signals: { low: false, reset: false },
+    updatedAt: 0,
+    seq: 0,
+};
+
+function readProtoVarint(buf, offset) {
+    let value = 0n;
+    let shift = 0n;
+    let i = offset;
+    while (i < buf.length && shift < 64n) {
+        const b = buf[i++];
+        value |= BigInt(b & 0x7f) << shift;
+        if (!(b & 0x80)) return [Number(value), i];
+        shift += 7n;
+    }
+    return [null, buf.length];
+}
+
+function parseProtoFields(buf) {
+    const fields = new Map();
+    if (!buf) return fields;
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    let i = 0;
+    while (i < b.length) {
+        const [tag, afterTag] = readProtoVarint(b, i);
+        if (tag === null) break;
+        const fieldNum = tag >>> 3;
+        const wireType = tag & 7;
+        if (wireType === 0) {
+            const [val, next] = readProtoVarint(b, afterTag);
+            fields.set(fieldNum, val);
+            i = next;
+        } else if (wireType === 2) {
+            const [len, start] = readProtoVarint(b, afterTag);
+            if (len === null || len < 0 || start + len > b.length) break;
+            fields.set(fieldNum, b.subarray(start, start + len));
+            i = start + len;
+        } else if (wireType === 5) {
+            i = afterTag + 4;
+        } else if (wireType === 1) {
+            i = afterTag + 8;
+        } else {
+            break;
+        }
+    }
+    return fields;
+}
+
+function decodeExecutorContextLimit(rawBuf) {
+    try {
+        if (!rawBuf) return 0;
+        const top = parseProtoFields(rawBuf);
+        const f10 = top.get(10);
+        if (!Buffer.isBuffer(f10)) return 0;
+        const m10 = parseProtoFields(f10);
+        const f2 = m10.get(2);
+        if (!Buffer.isBuffer(f2)) return 0;
+        const m2 = parseProtoFields(f2);
+        const limit = Number(m2.get(5) || 0);
+        return Number.isSafeInteger(limit) && limit >= 8192 && limit <= 16777216 ? limit : 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
+function extractModelSlugFromGenBlob(rawBuf) {
+    if (!rawBuf) return '';
+    try {
+        const text = Buffer.from(rawBuf).toString('utf8');
+        const matches = text.match(/\b(?:gemini-[a-z0-9.-]+|claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+)\b/gi) || [];
+        for (const m of matches) {
+            const low = m.toLowerCase();
+            if (low === 'gemini-flash-worker-agy') continue;
+            if (low.length >= 6 && low.length <= 48) return low;
+        }
+    } catch (_) {}
+    return '';
+}
+
+function parsePbtxtSelectedModel(text) {
+    if (typeof text !== 'string' || !text) return '';
+    const m = text.match(/selected_model\s*:\s*"([^"\r\n]{3,48})"/i) ||
+        text.match(/model\s*:\s*"((?:gemini|claude|gpt)-[a-z0-9._-]{2,48})"/i);
+    return m ? m[1].trim() : '';
+}
+
+function resolveEffectiveContextLimit(dbLimit, modelName) {
+    if (Number.isSafeInteger(dbLimit) && dbLimit > 0) return dbLimit;
+    const m = String(modelName || '').trim().toLowerCase();
+    if (!m) return 0;
+    if (/gemini-4|orchestrator/.test(m)) return 512000;
+    if (/^(?:claude|gpt)-/.test(m)) return 256000;
+    return 0;
+}
+
+function readConversationDbMeta(cid) {
+    if (!UUID_RE.test(String(cid || ''))) return { model: '', limit: 0 };
+    const brainDir = path.resolve(resolveBrainDir());
+    const appDataDir = path.dirname(brainDir);
+    const dbPath = path.join(appDataDir, 'conversations', `${cid}.db`);
+    const statePath = path.join(appDataDir, 'antigravity_state.pbtxt');
+
+    let dbSt = null;
+    let walSt = null;
+    let pbSt = null;
+    try { dbSt = fs.statSync(dbPath); } catch (_) {}
+    try { walSt = fs.statSync(`${dbPath}-wal`); } catch (_) {}
+    try { pbSt = fs.statSync(statePath); } catch (_) {}
+
+    const sig = `${dbSt ? `${dbSt.mtimeMs}:${dbSt.size}` : '0'}|${walSt ? `${walSt.mtimeMs}:${walSt.size}` : '0'}|${pbSt ? `${pbSt.mtimeMs}:${pbSt.size}` : '0'}`;
+    const cached = conversationDbMetaCache.get(cid);
+    if (cached && cached.sig === sig) {
+        return cached.val;
+    }
+
+    let model = '';
+    let limit = 0;
+
+    if (dbSt && dbSt.isFile() && dbSt.size > 0) {
+        const DatabaseSync = getSqliteDatabaseSync();
+        if (DatabaseSync) {
+            let db = null;
+            try {
+                db = new DatabaseSync(dbPath, { readOnly: true });
+                const tblRows = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
+                const tables = new Set(tblRows.map((r) => String(r && r.name || '')));
+                if (tables.has('executor_metadata')) {
+                    const exRow = db.prepare('SELECT data FROM executor_metadata ORDER BY rowid DESC LIMIT 1').get();
+                    if (exRow && exRow.data) {
+                        limit = decodeExecutorContextLimit(exRow.data);
+                    }
+                }
+                if (tables.has('gen_metadata')) {
+                    const gRows = db.prepare('SELECT data FROM gen_metadata ORDER BY rowid DESC LIMIT 5').all();
+                    for (const gRow of gRows) {
+                        const slug = extractModelSlugFromGenBlob(gRow && gRow.data);
+                        if (slug) {
+                            model = slug;
+                            break;
+                        }
+                    }
+                }
+            } catch (_) {
+                // Busy lock or transient SQLite state: fall back without crashing
+            } finally {
+                if (db) {
+                    try { db.close(); } catch (_) {}
+                }
+            }
+        }
+    }
+
+    if (!model && pbSt && pbSt.isFile() && pbSt.size <= 256 * 1024) {
+        try {
+            model = parsePbtxtSelectedModel(fs.readFileSync(statePath, 'utf8'));
+        } catch (_) {}
+    }
+
+    const val = { model, limit };
+    touchLruMap(conversationDbMetaCache, cid, { sig, val }, 16);
+    return val;
+}
+
+function buildNormalizedBuckets(tracker, effectiveCtx) {
+    const raw = tracker && tracker.bucketRaw ? tracker.bucketRaw : { messages: 0, replies: 0, tools: 0, system: 0 };
+    const msgs = Math.max(0, Math.round(raw.messages || 0));
+    const reps = Math.max(0, Math.round(raw.replies || 0));
+    const tls = Math.max(0, Math.round(raw.tools || 0));
+    const sys = Math.max(0, Math.round(raw.system || 0));
+    const rawSum = msgs + reps + tls + sys;
+    if (!effectiveCtx || effectiveCtx <= 0) {
+        return { messages: 0, replies: 0, tools: 0, system: 0 };
+    }
+    if (rawSum <= 0) {
+        return { messages: 0, replies: 0, tools: 0, system: effectiveCtx };
+    }
+    if (rawSum <= effectiveCtx) {
+        return {
+            messages: msgs,
+            replies: reps,
+            tools: tls,
+            system: sys + (effectiveCtx - rawSum),
+        };
+    }
+    const scale = effectiveCtx / rawSum;
+    const mScaled = Math.floor(msgs * scale);
+    const rScaled = Math.floor(reps * scale);
+    const tScaled = Math.floor(tls * scale);
+    return {
+        messages: mScaled,
+        replies: rScaled,
+        tools: tScaled,
+        system: Math.max(0, effectiveCtx - mScaled - rScaled - tScaled),
+    };
+}
+
+function resolveHookActivityPathSafe() {
+    if (process.env.AGY_HOOK_STATE_PATH) {
+        return path.resolve(process.env.AGY_HOOK_STATE_PATH);
+    }
+    if (process.env.AGY_BRAIN_DIR) {
+        return path.join(path.dirname(path.resolve(process.env.AGY_BRAIN_DIR)), 'hook_activity_state.json');
+    }
+    return path.join(os.homedir(), '.gemini', 'antigravity', 'hook_activity_state.json');
+}
+
+function readHookActivityForCid(cid) {
+    const empty = { hookWorkPhase: '', hookTool: '', hookReward: '', hookRecovering: false, mtimeMs: 0 };
+    if (!UUID_RE.test(String(cid || ''))) return empty;
+    const hookPath = resolveHookActivityPathSafe();
+    let st = null;
+    try {
+        st = fs.lstatSync(hookPath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > 256 * 1024) return empty;
+    } catch (_) {
+        return empty;
+    }
+    const sig = `${st.mtimeMs}:${st.size}`;
+    if (hookActivityCache.sig !== sig) {
+        try {
+            const parsed = stripProtoKeys(parseJsonFileSync(hookPath));
+            hookActivityCache = { sig, data: isPlainObject(parsed) ? parsed : null };
+        } catch (_) {
+            return empty;
+        }
+    }
+    const doc = hookActivityCache.data;
+    const entry = doc && isPlainObject(doc.byCid) && isPlainObject(doc.byCid[cid]) ? doc.byCid[cid] : null;
+    if (!entry || !Number.isFinite(entry.updatedAt)) return empty;
+    const now = Date.now();
+    const age = now - entry.updatedAt;
+    const leaseMs = entry.workPhase === 'wrench' ? 180000 : 90000;
+    if (age < 0 || age > leaseMs) return { ...empty, mtimeMs: st.mtimeMs };
+    const rewardFresh = typeof entry.reward === 'string' && age <= 8000 ? entry.reward : '';
+    const recovering = Number.isFinite(entry.recoveryUntil) && entry.recoveryUntil > now;
+    return {
+        hookWorkPhase: entry.event === 'Stop' ? '' : String(entry.workPhase || ''),
+        hookTool: sanitizeDisplayLabel(String(entry.tool || ''), 48),
+        hookReward: rewardFresh,
+        hookRecovering: recovering,
+        mtimeMs: st.mtimeMs,
+    };
+}
+
+function parseQuotaPayload(payload) {
+    if (!payload || typeof payload !== 'object' || payload.status !== 'SUCCESS') {
+        return { available: false, windows: {} };
+    }
+    if (!payload.command || payload.command.name !== 'usage') {
+        return { available: false, windows: {} };
+    }
+    const groups = Array.isArray(payload.command.data && payload.command.data.groups)
+        ? payload.command.data.groups
+        : [];
+    const windows = {};
+    for (const grp of groups) {
+        const buckets = Array.isArray(grp && grp.buckets) ? grp.buckets : [];
+        for (const b of buckets) {
+            if (!b || b.disabled === true) continue;
+            const targetKey = QUOTA_BUCKET_KEY_MAP[b.id];
+            if (!targetKey) continue;
+            const frac = Number(b.remaining_fraction);
+            if (!Number.isFinite(frac) || frac < 0 || frac > 1) continue;
+            const parsedReset = typeof b.reset_time === 'string' ? Date.parse(b.reset_time) : NaN;
+            const resetTime = Number.isFinite(parsedReset) && parsedReset > 0 ? new Date(parsedReset).toISOString() : null;
+            const prev = windows[targetKey];
+            if (
+                !prev ||
+                frac < prev.fraction ||
+                (frac === prev.fraction && resetTime && (!prev.resetTime || resetTime < prev.resetTime))
+            ) {
+                windows[targetKey] = { fraction: frac, resetTime };
+            }
+        }
+    }
+    return Object.keys(windows).length > 0 ? { available: true, windows } : { available: false, windows: {} };
+}
+
+function computeQuotaSignals(previousWindows, currentWindows) {
+    const keys = Object.values(QUOTA_BUCKET_KEY_MAP);
+    let low = false;
+    let reset = false;
+    for (const k of keys) {
+        const cur = currentWindows && currentWindows[k];
+        const prev = previousWindows && previousWindows[k];
+        if (cur && Number.isFinite(cur.fraction)) {
+            if (cur.fraction < 0.25) low = true;
+            if (prev && Number.isFinite(prev.fraction) && prev.fraction < 0.25 && cur.fraction >= 0.9) {
+                reset = true;
+            }
+        }
+    }
+    return { low, reset };
+}
+
+function getQuotaSnapshotPayload() {
+    const age = Date.now() - (quotaState.updatedAt || 0);
+    if (!quotaState.available || age < 0 || age > QUOTA_SNAPSHOT_MAX_AGE_MS) {
+        return { available: false, windows: {}, signals: { low: false, reset: false }, updatedAt: quotaState.updatedAt || 0 };
+    }
+    return {
+        available: true,
+        windows: quotaState.windows,
+        signals: quotaState.signals,
+        updatedAt: quotaState.updatedAt,
+    };
+}
+
+function execFileWithDeadline(cmd, args, opts) {
+    return new Promise((resolve, reject) => {
+        let expired = false;
+        let killTimer = null;
+        const timeoutMs = Number(opts && opts.timeout) || 15000;
+        const child = execFile(cmd, args, opts, (err, stdout, stderr) => {
+            clearTimeout(timer);
+            clearTimeout(killTimer);
+            if (expired) {
+                reject(Object.assign(new Error('Quota command timed out'), { killed: true, code: 'ETIMEDOUT' }));
+            } else if (err) {
+                err.stderr = stderr;
+                reject(err);
+            } else {
+                resolve({ stdout: String(stdout || '') });
+            }
+        });
+        const timer = setTimeout(() => {
+            expired = true;
+            try { child.kill('SIGTERM'); } catch (_) {}
+            killTimer = setTimeout(() => {
+                try { child.kill('SIGKILL'); } catch (_) {}
+                try { if (child.stdout) child.stdout.destroy(); } catch (_) {}
+                try { if (child.stderr) child.stderr.destroy(); } catch (_) {}
+                reject(Object.assign(new Error('Quota command timed out'), { killed: true, code: 'ETIMEDOUT' }));
+            }, 250);
+        }, timeoutMs);
+    });
+}
+
+async function fetchAgyQuotaSafe(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    if (process.env.AGY_DISABLE_QUOTA_POLL === '1' || (process.env.AGY_BRAIN_DIR && !force)) {
+        return getQuotaSnapshotPayload();
+    }
+    const now = Date.now();
+    if (!force && quotaState.available && now - quotaState.updatedAt < QUOTA_REFRESH_INTERVAL_MS) {
+        return getQuotaSnapshotPayload();
+    }
+    if (quotaPendingPromise) return quotaPendingPromise;
+
+    const agyBin = resolveAgyCliBinary();
+    if (!agyBin) return getQuotaSnapshotPayload();
+
+    const win = process.platform === 'win32';
+    const sep = win ? ';' : ':';
+    const childEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+        const normKey = win ? k.toUpperCase() : k;
+        if (QUOTA_CHILD_ENV_KEYS.has(normKey) && typeof v === 'string') {
+            childEnv[k] = v;
+        }
+    }
+    const pathEntries = String(process.env.PATH || process.env.Path || '')
+        .split(sep)
+        .map((d) => d.trim().replace(/^"+|"+$/g, ''))
+        .filter((d) => d && path.isAbsolute(d));
+    const binDir = path.dirname(agyBin);
+    if (path.isAbsolute(binDir) && !pathEntries.includes(binDir)) pathEntries.push(binDir);
+    childEnv.PATH = pathEntries.join(sep);
+
+    quotaPendingPromise = (async () => {
+        try {
+            let parsed = null;
+            try {
+                const { stdout } = await execFileWithDeadline(agyBin, ['usage', '--json'], {
+                    env: childEnv,
+                    timeout: 15000,
+                    maxBuffer: 256 * 1024,
+                    windowsHide: true,
+                });
+                parsed = parseQuotaPayload(JSON.parse(stripBom(stdout)));
+            } catch (err) {
+                const detail = `${err && err.stderr ? err.stderr : ''} ${err && err.message ? err.message : ''}`;
+                if (!err?.killed && /(?:unexpected argument|unknown (?:command|subcommand)|unrecognized (?:command|subcommand)).*usage/i.test(detail)) {
+                    const { stdout } = await execFileWithDeadline(agyBin, ['-p', '/usage', '--output-format', 'json'], {
+                        env: childEnv,
+                        timeout: 45000,
+                        maxBuffer: 512 * 1024,
+                        windowsHide: true,
+                    });
+                    parsed = parseQuotaPayload(JSON.parse(stripBom(stdout)));
+                }
+            }
+            if (parsed && parsed.available) {
+                const prev = quotaState.windows || {};
+                quotaState.previousWindows = prev;
+                quotaState.windows = parsed.windows;
+                quotaState.available = true;
+                quotaState.signals = computeQuotaSignals(prev, parsed.windows);
+                quotaState.updatedAt = Date.now();
+                quotaState.seq++;
+            }
+        } catch (_) {
+            // Keep last known reading until QUOTA_SNAPSHOT_MAX_AGE_MS
+        } finally {
+            quotaPendingPromise = null;
+        }
+        return getQuotaSnapshotPayload();
+    })();
+    return quotaPendingPromise;
+}
+
+function parseCustomQuotesObject(raw) {
+    const out = { states: {}, ambient: [], languages: {} };
+    const clean = stripProtoKeys(raw);
+    if (!isPlainObject(clean)) return out;
+
+    const sanitizeLines = (arr) => {
+        if (!Array.isArray(arr)) return [];
+        const seen = new Set();
+        const res = [];
+        for (const item of arr) {
+            if (typeof item !== 'string') continue;
+            const line = item.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 160);
+            if (!line || seen.has(line)) continue;
+            seen.add(line);
+            res.push(line);
+            if (res.length >= 40) break;
+        }
+        return res;
+    };
+
+    const statesSrc = isPlainObject(clean.states) ? clean.states : clean;
+    for (const [k, v] of Object.entries(statesSrc)) {
+        if (k === 'states' || k === 'ambient' || k === 'languages') continue;
+        const cleanKey = String(k).trim().toLowerCase();
+        if (!/^[a-z0-9_]{1,40}$/.test(cleanKey)) continue;
+        const lines = sanitizeLines(v);
+        if (lines.length > 0) out.states[cleanKey] = lines;
+    }
+    if (Array.isArray(clean.ambient)) {
+        out.ambient = sanitizeLines(clean.ambient);
+    }
+    if (isPlainObject(clean.languages)) {
+        for (const [lang, langBlock] of Object.entries(clean.languages)) {
+            if (!/^(?:vi|en|ja)$/.test(lang) || !isPlainObject(langBlock)) continue;
+            const parsedLang = { states: {}, ambient: [] };
+            if (isPlainObject(langBlock.states)) {
+                for (const [sk, sv] of Object.entries(langBlock.states)) {
+                    const ck = String(sk).trim().toLowerCase();
+                    if (/^[a-z0-9_]{1,40}$/.test(ck)) {
+                        const lns = sanitizeLines(sv);
+                        if (lns.length > 0) parsedLang.states[ck] = lns;
+                    }
+                }
+            }
+            if (Array.isArray(langBlock.ambient)) {
+                parsedLang.ambient = sanitizeLines(langBlock.ambient);
+            }
+            out.languages[lang] = parsedLang;
+        }
+    }
+    return out;
+}
+
+function readCustomQuotesSafe() {
+    const quotesPath = process.env.AGY_CUSTOM_QUOTES_PATH
+        ? path.resolve(process.env.AGY_CUSTOM_QUOTES_PATH)
+        : path.join(os.homedir(), '.gemini', 'antigravity', 'custom-quotes.json');
+    let st = null;
+    try {
+        st = fs.lstatSync(quotesPath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) {
+            return { states: {}, ambient: [], languages: {} };
+        }
+    } catch (_) {
+        return { states: {}, ambient: [], languages: {} };
+    }
+    const sig = `${st.mtimeMs}:${st.size}`;
+    if (customQuotesCache.sig === sig) {
+        return customQuotesCache.data;
+    }
+    try {
+        const parsed = parseCustomQuotesObject(parseJsonFileSync(quotesPath));
+        customQuotesCache = { sig, data: parsed };
+        return parsed;
+    } catch (_) {
+        return { states: {}, ambient: [], languages: {} };
+    }
+}
+
+const SEMVER_RE = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function parseSemver(val) {
+    if (typeof val !== 'string') return null;
+    const m = SEMVER_RE.exec(val.trim());
+    if (!m) return null;
+    return {
+        major: Number(m[1]),
+        minor: Number(m[2]),
+        patch: Number(m[3]),
+        pre: m[4] ? m[4].split('.') : [],
+        normalized: val.trim().replace(/^v/, ''),
+    };
+}
+
+function compareSemver(left, right) {
+    const a = parseSemver(left);
+    const b = parseSemver(right);
+    if (!a || !b) return null;
+    for (const part of ['major', 'minor', 'patch']) {
+        if (a[part] < b[part]) return -1;
+        if (a[part] > b[part]) return 1;
+    }
+    if (!a.pre.length && !b.pre.length) return 0;
+    if (!a.pre.length) return 1;
+    if (!b.pre.length) return -1;
+    const len = Math.max(a.pre.length, b.pre.length);
+    for (let i = 0; i < len; i++) {
+        if (a.pre[i] === undefined) return -1;
+        if (b.pre[i] === undefined) return 1;
+        if (a.pre[i] === b.pre[i]) continue;
+        const an = /^[0-9]+$/.test(a.pre[i]);
+        const bn = /^[0-9]+$/.test(b.pre[i]);
+        if (an && bn) return Number(a.pre[i]) < Number(b.pre[i]) ? -1 : 1;
+        if (an !== bn) return an ? -1 : 1;
+        return a.pre[i] < b.pre[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+function isValidReleaseHtmlUrl(url, version) {
+    if (typeof url !== 'string' || !version) return false;
+    const base = `https://github.com/${GITHUB_REPO_SLUG}/releases/tag/`;
+    return url === `${base}v${version}` || url === `${base}${version}`;
+}
+
+function resolveUpdateCachePath() {
+    if (process.env.AGY_UPDATE_CACHE_PATH) {
+        return path.resolve(process.env.AGY_UPDATE_CACHE_PATH);
+    }
+    return path.join(os.homedir(), '.gemini', 'antigravity', 'theme_update_cache.json');
+}
+
+function getCurrentPluginVersion() {
+    try {
+        const pkg = parseJsonFileSync(path.join(ROOT_DIR, 'package.json'));
+        if (pkg && typeof pkg.version === 'string' && parseSemver(pkg.version)) {
+            return pkg.version.trim();
+        }
+    } catch (_) {}
+    return '3.7.0';
+}
+
+function readUpdateCacheSafe() {
+    const cachePath = resolveUpdateCachePath();
+    try {
+        if (!fs.existsSync(cachePath)) return {};
+        const data = stripProtoKeys(parseJsonFileSync(cachePath));
+        return isPlainObject(data) ? data : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function writeUpdateCacheSafe(obj) {
+    const cachePath = resolveUpdateCachePath();
+    try {
+        const json = JSON.stringify(obj, null, 2);
+        if (typeof writeFileAtomicSync === 'function') {
+            writeFileAtomicSync(cachePath, json, 0o600);
+        } else {
+            fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
+            fs.writeFileSync(cachePath, json, { encoding: 'utf8', mode: 0o600 });
+        }
+    } catch (_) {}
+}
+
+function fetchLatestReleaseJson() {
+    return new Promise((resolve, reject) => {
+        const req = https.get(
+            `https://api.github.com/repos/${GITHUB_REPO_SLUG}/releases/latest`,
+            {
+                agent: false,
+                timeout: 5000,
+                headers: {
+                    Accept: 'application/vnd.github+json',
+                    'User-Agent': 'Antigravity-Shinobu-Theme-UpdateCheck',
+                },
+            },
+            (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    reject(new Error(`HTTP ${res.statusCode}`));
+                    return;
+                }
+                let raw = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                    raw += chunk;
+                    if (raw.length > 1024 * 1024) {
+                        res.destroy();
+                        reject(new Error('Response too large'));
+                    }
+                });
+                res.on('end', () => {
+                    try {
+                        resolve(JSON.parse(raw));
+                    } catch (err) {
+                        reject(err);
+                    }
+                });
+            }
+        );
+        req.on('timeout', () => { req.destroy(new Error('Timeout')); });
+        req.on('error', reject);
+    });
+}
+
+async function getThemeUpdateStatus(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const currentVersion = getCurrentPluginVersion();
+    const cfg = readConfig();
+    const cache = readUpdateCacheSafe();
+    const now = Date.now();
+    const checkedAt = Number(cache.checkedAt) || 0;
+    const cacheFresh = checkedAt > 0 && now - checkedAt >= 0 && now - checkedAt < UPDATE_CACHE_TTL_MS;
+
+    const buildOut = (c, status) => {
+        const latestVer = parseSemver(c.latestVersion)?.normalized || '';
+        const dismissedVer = parseSemver(c.dismissedVersion)?.normalized || '';
+        const validUrl = isValidReleaseHtmlUrl(c.releaseUrl, latestVer) ? c.releaseUrl : '';
+        const hasNewer = Boolean(latestVer && validUrl && compareSemver(latestVer, currentVersion) === 1);
+        const notDismissed = !dismissedVer || compareSemver(latestVer, dismissedVer) === 1;
+        const updateAvailable = Boolean(cfg.checkUpdates !== false && hasNewer && notDismissed);
+        return {
+            ok: true,
+            status,
+            currentVersion,
+            latestVersion: latestVer || currentVersion,
+            releaseUrl: validUrl,
+            updateAvailable,
+            checkedAt: Number(c.checkedAt) || 0,
+        };
+    };
+
+    if (
+        process.env.AGY_DISABLE_UPDATE_CHECK === '1' ||
+        (process.env.AGY_BRAIN_DIR && !force) ||
+        (!force && cfg.checkUpdates === false) ||
+        (!force && cacheFresh)
+    ) {
+        return buildOut(cache, cacheFresh ? 'cached' : 'skipped');
+    }
+
+    try {
+        const rel = await fetchLatestReleaseJson();
+        if (rel && rel.draft !== true && rel.prerelease !== true) {
+            const parsedTag = parseSemver(rel.tag_name);
+            if (parsedTag && !parsedTag.pre.length && isValidReleaseHtmlUrl(rel.html_url, parsedTag.normalized)) {
+                const nextCache = {
+                    ...cache,
+                    checkedAt: now,
+                    latestVersion: parsedTag.normalized,
+                    releaseUrl: rel.html_url,
+                };
+                writeUpdateCacheSafe(nextCache);
+                return buildOut(nextCache, 'checked');
+            }
+        }
+        const touchCache = { ...cache, checkedAt: now };
+        writeUpdateCacheSafe(touchCache);
+        return buildOut(touchCache, 'latest');
+    } catch (_) {
+        return buildOut(cache, 'failed');
+    }
+}
+
+function dismissThemeUpdateVersion(version) {
+    const parsed = parseSemver(String(version || ''));
+    if (!parsed) return false;
+    const cache = readUpdateCacheSafe();
+    writeUpdateCacheSafe({ ...cache, dismissedVersion: parsed.normalized });
+    return true;
+}
+
+function readSmallApiJsonBody(req, maxBytes = 4096) {
+    return new Promise((resolve, reject) => {
+        let total = 0;
+        const chunks = [];
+        req.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+                reject(new Error('Body too large'));
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            try {
+                const raw = Buffer.concat(chunks).toString('utf8').trim();
+                resolve(raw ? stripProtoKeys(JSON.parse(raw)) : {});
+            } catch (err) {
+                reject(err);
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+async function handleV37ApiRequest(req, res, rawPathname, params, apiHeaders) {
+    const sendJson = (status, obj) => {
+        const body = JSON.stringify(obj);
+        res.writeHead(status, {
+            ...apiHeaders,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body),
+        });
+        res.end(body);
+    };
+
+    if (rawPathname === '/__custom_quotes') {
+        if (req.method !== 'GET') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        return sendJson(200, { ok: true, quotes: readCustomQuotesSafe() });
+    }
+    if (rawPathname === '/__update_status') {
+        if (req.method !== 'GET') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        const status = await getThemeUpdateStatus({ force: params.get('force') === '1' });
+        return sendJson(200, status);
+    }
+    if (rawPathname === '/__update_dismiss') {
+        if (req.method !== 'POST') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        try {
+            const body = await readSmallApiJsonBody(req, 2048);
+            const ok = dismissThemeUpdateVersion(body && body.version);
+            return sendJson(ok ? 200 : 400, { ok });
+        } catch (_) {
+            return sendJson(400, { ok: false });
+        }
+    }
+    if (rawPathname === '/__quota_refresh') {
+        if (req.method !== 'POST') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        const quota = await fetchAgyQuotaSafe({ force: true });
+        return sendJson(200, { ok: true, quota });
+    }
 }
 
 /* ==========================================================================
@@ -3073,12 +3937,17 @@ function startAssetServer() {
                 return;
             }
 
-            // 1. Authenticated Telemetry, SSE Streaming & Hydrogen Chibi NPC Endpoints
+            // 1. Authenticated Telemetry, SSE Streaming, v3.7 APIs & Hydrogen Chibi NPC Endpoints
             const isNpcEndpoint =
                 rawPathname === '/__npc_chat' ||
                 rawPathname === '/__npc_warmup' ||
                 rawPathname === '/__npc_reset';
-            if (rawPathname === '/__telemetry' || rawPathname === '/__events' || isNpcEndpoint) {
+            const isV37Endpoint =
+                rawPathname === '/__custom_quotes' ||
+                rawPathname === '/__update_status' ||
+                rawPathname === '/__update_dismiss' ||
+                rawPathname === '/__quota_refresh';
+            if (rawPathname === '/__telemetry' || rawPathname === '/__events' || isNpcEndpoint || isV37Endpoint) {
                 const originHdr = req.headers.origin;
                 if (!isOriginAllowedForApi(originHdr)) {
                     res.writeHead(403, {
@@ -3091,9 +3960,9 @@ function startAssetServer() {
                 }
 
                 const apiHeaders = buildApiCorsHeaders(originHdr, req);
-                if (isNpcEndpoint) {
+                if (isNpcEndpoint || isV37Endpoint) {
                     apiHeaders['Access-Control-Allow-Headers'] = 'X-Agy-Token, Content-Type';
-                    apiHeaders['Access-Control-Allow-Methods'] = 'POST, OPTIONS';
+                    apiHeaders['Access-Control-Allow-Methods'] = isNpcEndpoint ? 'POST, OPTIONS' : 'GET, POST, OPTIONS';
                 }
 
                 if (req.method === 'OPTIONS') {
@@ -3102,7 +3971,7 @@ function startAssetServer() {
                     return;
                 }
 
-                if (!isNpcEndpoint && req.method !== 'GET') {
+                if (!isNpcEndpoint && !isV37Endpoint && req.method !== 'GET') {
                     res.writeHead(405, { ...apiHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
                     res.end('Method Not Allowed');
                     return;
@@ -3121,6 +3990,10 @@ function startAssetServer() {
                 }
 
                 const params = new URLSearchParams(queryString);
+                if (isV37Endpoint) {
+                    handleV37ApiRequest(req, res, rawPathname, params, apiHeaders);
+                    return;
+                }
                 const cid = String(params.get('cid') || '').trim().toLowerCase();
 
                 if (rawPathname === '/__events') {
@@ -4576,6 +5449,10 @@ process.on('unhandledRejection', (reason) => {
 log(`Theme daemon started (PID ${process.pid}, platform=${process.platform}, portFile=${resolvePortFile()}).`);
 checkAntigravityUpdateAndHeal();
 setInterval(checkAntigravityUpdateAndHeal, 120000);
+if (process.env.AGY_DISABLE_QUOTA_POLL !== '1' && !process.env.AGY_BRAIN_DIR) {
+    setTimeout(() => { fetchAgyQuotaSafe().catch(() => {}); }, 4000).unref();
+    setInterval(() => { fetchAgyQuotaSafe().catch(() => {}); }, QUOTA_REFRESH_INTERVAL_MS).unref();
+}
 startAssetServer().then(() => {
     watchPayload();
     watchExternalConfig();

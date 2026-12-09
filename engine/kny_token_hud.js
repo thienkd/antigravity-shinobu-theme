@@ -153,6 +153,17 @@
     lastServerStepIdx: -1,
 
     serverCtxTokens: 0,
+    serverContextLimit: 0,
+    compactionCount: 0,
+    compactionSavedTokens: 0,
+    contextBuckets: null,
+    serverQuota: null,
+    heraldQuietTimer: 0,
+    heraldPendingOpts: null,
+    heraldMinDisplayUntil: 0,
+    detBucketRow: null,
+    detBucketVal: null,
+    detQuotaRefreshBtn: null,
     serverCacheTokens: 0,
     serverTurnTokens: 0,
     serverTotalOutTokens: 0,
@@ -2407,6 +2418,10 @@
   function dismissKasugaiHerald() {
     clearTimeout(state.heraldTimer);
     state.heraldTimer = 0;
+    clearTimeout(state.heraldQuietTimer);
+    state.heraldQuietTimer = 0;
+    state.heraldPendingOpts = null;
+    state.heraldMinDisplayUntil = 0;
     state.heraldVisible = false;
     if (state.heraldEl) {
       delete state.heraldEl.dataset.visible;
@@ -2420,15 +2435,38 @@
 
     const now = Date.now();
     const force = Boolean(opts.force);
+    const urgent = Boolean(opts.urgent);
+
+    if (!force && !urgent && state.heraldVisible && state.heraldMinDisplayUntil > now) {
+      state.heraldPendingOpts = { ...opts };
+      if (!state.heraldQuietTimer) {
+        const waitMs = Math.max(200, state.heraldMinDisplayUntil - now);
+        state.heraldQuietTimer = setTimeout(() => {
+          state.heraldQuietTimer = 0;
+          const pending = state.heraldPendingOpts;
+          state.heraldPendingOpts = null;
+          if (pending) {
+            summonKasugaiHerald({ ...pending, force: true });
+          }
+        }, waitMs);
+      }
+      return { ok: true, queued: true, reason: 'quiet_throttle' };
+    }
+
     if (!force && now - state.heraldLastShownAt < HERALD_COOLDOWN_MS) {
       return { ok: false, reason: 'cooldown' };
     }
+
+    clearTimeout(state.heraldQuietTimer);
+    state.heraldQuietTimer = 0;
+    state.heraldPendingOpts = null;
 
     const comp = resolveHeraldCompanion(opts.themeCfg, opts.themeKey);
     state.heraldKind = comp.kind;
     state.heraldCharId = comp.charId;
     state.heraldCompanionName = comp.name;
     state.heraldLastShownAt = now;
+    state.heraldMinDisplayUntil = now + 5000;
     state.heraldLastTriggerReason = String(opts.reason || 'manual');
     state.heraldVisible = true;
 
@@ -2687,6 +2725,15 @@
     const turnCnt = Number(snap.turnCount) || 0;
 
     state.serverCtxTokens = ctxTok;
+    state.serverContextLimit = Number(snap.contextLimit) > 0 ? Number(snap.contextLimit) : 0;
+    state.compactionCount = Number(snap.compactionCount) > 0 ? Number(snap.compactionCount) : 0;
+    state.compactionSavedTokens = Number(snap.compactionSavedTokens) > 0 ? Number(snap.compactionSavedTokens) : 0;
+    if (snap.contextBuckets && typeof snap.contextBuckets === 'object') {
+      state.contextBuckets = snap.contextBuckets;
+    }
+    if (snap.quota && typeof snap.quota === 'object') {
+      state.serverQuota = snap.quota;
+    }
     state.serverCacheTokens = cacheTok;
     state.serverTurnTokens = turnTok;
     state.serverTotalOutTokens = outTok;
@@ -2793,10 +2840,15 @@
       }
       if (window.__AGY_KNY_CHIBI_AURA__ && typeof window.__AGY_KNY_CHIBI_AURA__.setLive2dWorkState === 'function') {
         try {
+          const qSignals = state.serverQuota && state.serverQuota.signals ? state.serverQuota.signals : {};
+          const reward = snap.hookReward || (qSignals.reset ? 'reset_hype' : '');
           window.__AGY_KNY_CHIBI_AURA__.setLive2dWorkState({
             working: Boolean(state.serverIsWorking || state.isWorking),
             crisis: Boolean(state.crisisState),
-            bladeHeat: state.bladeHeat || 0
+            bladeHeat: state.bladeHeat || 0,
+            workPhase: typeof snap.hookWorkPhase === 'string' ? snap.hookWorkPhase : '',
+            quotaLow: Boolean(qSignals.low),
+            reward
           });
         } catch (_) {}
       }
@@ -3280,6 +3332,10 @@
     state.wasWorking = false;
     state.pollWasWorking = false;
     state.serverCtxTokens = 0;
+    state.serverContextLimit = 0;
+    state.compactionCount = 0;
+    state.compactionSavedTokens = 0;
+    state.contextBuckets = null;
     state.serverCacheTokens = 0;
     state.serverTurnTokens = 0;
     state.serverTotalOutTokens = 0;
@@ -3458,9 +3514,10 @@
 
     const ctxRounded = Math.max(0, Math.round(state.dispCtxTokens));
     const turnRounded = Math.max(0, Math.round(state.dispTurnTokens));
-    const ctxRatio = Math.max(0, Math.min(1, ctxRounded / DEFAULT_CONTEXT_WINDOW));
+    const activeCtxLimit = state.serverContextLimit > 0 ? state.serverContextLimit : DEFAULT_CONTEXT_WINDOW;
+    const ctxRatio = Math.max(0, Math.min(1, ctxRounded / activeCtxLimit));
     const cacheRatio = state.serverCacheTokens > 0
-      ? Math.max(0, Math.min(ctxRatio, state.serverCacheTokens / DEFAULT_CONTEXT_WINDOW))
+      ? Math.max(0, Math.min(ctxRatio, state.serverCacheTokens / activeCtxLimit))
       : 0;
     const ctxPctStr = (ctxRatio * 100).toFixed(1) + '%';
 
@@ -3520,7 +3577,8 @@
         }
       }
       if (state.detCtxVal) {
-        setTextIfChanged(state.detCtxVal, `${formatExactInt(ctxRounded)} / 1.05M (${ctxPctStr})`);
+        const limitLabel = activeCtxLimit === DEFAULT_CONTEXT_WINDOW ? '1.05M' : formatCompactTokens(activeCtxLimit);
+        setTextIfChanged(state.detCtxVal, `${formatExactInt(ctxRounded)} / ${limitLabel} (${ctxPctStr})`);
       }
       if (state.detCtxMeter) {
         const nextMeterW = `${Math.max(2, Math.round(ctxRatio * 100))}%`;
@@ -3571,9 +3629,35 @@
         setTextIfChanged(state.detSessionVal, `${formatExactInt(tot)} token`);
       }
       if (state.detModelVal) {
-        const qTxt = state.quotaPct !== null ? ` (${state.quotaPct}% hạn mức)` : '';
+        let qTxt = state.quotaPct !== null ? ` (${state.quotaPct}% hạn mức)` : '';
+        if (state.serverQuota && state.serverQuota.available && state.serverQuota.windows) {
+          const w = state.serverQuota.windows;
+          const qParts = [];
+          if (w.gemini5h) qParts.push(`Gem 5h:${Math.round(w.gemini5h.fraction * 100)}%`);
+          if (w.geminiWeekly) qParts.push(`W:${Math.round(w.geminiWeekly.fraction * 100)}%`);
+          if (w.claude5h) qParts.push(`3P 5h:${Math.round(w.claude5h.fraction * 100)}%`);
+          if (qParts.length > 0) qTxt = ` (${qParts.join(' · ')})`;
+        }
         const modelName = state.modelLabel || state.serverModelName || 'Tác tử Antigravity';
         setTextIfChanged(state.detModelVal, modelName + qTxt);
+      }
+      if (state.detBucketRow && state.detBucketVal) {
+        const b = state.contextBuckets;
+        const hasBuckets = Boolean(b && (b.messages > 0 || b.replies > 0 || b.tools > 0 || b.system > 0));
+        if (!hasBuckets && state.compactionCount <= 0) {
+          state.detBucketRow.style.display = 'none';
+          setTextIfChanged(state.detBucketVal, '');
+        } else {
+          state.detBucketRow.style.display = 'flex';
+          const parts = [];
+          if (hasBuckets) {
+            parts.push(`Tin ${formatCompactTokens(b.messages)} · AI ${formatCompactTokens(b.replies)} · Tool ${formatCompactTokens(b.tools)} · HT ${formatCompactTokens(b.system)}`);
+          }
+          if (state.compactionCount > 0) {
+            parts.push(`Nén ${state.compactionCount}x (-${formatCompactTokens(state.compactionSavedTokens)})`);
+          }
+          setTextIfChanged(state.detBucketVal, parts.join(' • '));
+        }
       }
       if (state.detWorkStateRow && state.detWorkStateVal) {
         const items = Array.isArray(state.workStateItems) ? state.workStateItems : [];
@@ -4010,13 +4094,43 @@
     const rVelocity = createIconRow(ic ? ic.getFuncSvg('burn_velocity', 13) : '', 'Nhịp rèn trực tiếp:');
     const rBlade = createIconRow(ic ? ic.getFuncSvg('katana_cast', 13) : '', 'Nhiệt độ Nhật Luân Đao:');
     const rCompact = createIconRow(ic ? ic.getFuncSvg('compact_seal', 13) : '', 'Nén phiên (/compact):');
+    const rBuckets = createIconRow(ic ? ic.getFuncSvg('context_scroll', 13) : '', 'Phân bổ ngữ cảnh:');
+    rBuckets.row.style.display = 'none';
     const rDraft = createIconRow(ic ? ic.getFuncSvg('draft_brush', 13) : '', 'Đang gõ trong ô chat:');
     const rSession = createIconRow(ic ? ic.getFuncSvg('session_sum', 13) : '', 'Tổng sinh ra cả phiên:');
     const rModel = createIconRow(ic ? ic.getFuncSvg('model_quota', 13) : '', 'Mô hình & Hạn mức:');
+    const quotaRefBtn = document.createElement('button');
+    quotaRefBtn.type = 'button';
+    quotaRefBtn.id = 'agy-tok-quota-refresh';
+    quotaRefBtn.textContent = '↻';
+    quotaRefBtn.title = 'Làm mới hạn mức (agy usage)';
+    quotaRefBtn.style.cssText = 'margin-left:6px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:#cbd5e1;border-radius:6px;padding:0 5px;font-size:10px;cursor:pointer;';
+    quotaRefBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const base = getSecureAssetBase();
+      if (!base || !/^https?:\/\/127\.0\.0\.1:\d+/.test(base) || typeof fetch !== 'function') return;
+      const url = base.replace(/\/?$/, '/') + '__quota_refresh';
+      quotaRefBtn.disabled = true;
+      fetch(url, {
+        method: 'POST',
+        headers: getSecureAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: '{}'
+      })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && data.quota) {
+            state.serverQuota = data.quota;
+            renderDomValues();
+          }
+        })
+        .catch(() => {})
+        .finally(() => { quotaRefBtn.disabled = false; });
+    });
+    rModel.row.appendChild(quotaRefBtn);
     const rTasks = createIconRow(ic ? ic.getFuncSvg('task_scroll', 13) : '', 'Tiến độ nhiệm vụ:');
     rTasks.row.style.display = 'none';
 
-    [rCtx, rCache, rTurn, rVelocity, rBlade, rCompact, rDraft, rSession, rModel, rTasks].forEach((r) => rows.appendChild(r.row));
+    [rCtx, rCache, rBuckets, rTurn, rVelocity, rBlade, rCompact, rDraft, rSession, rModel, rTasks].forEach((r) => rows.appendChild(r.row));
 
     pop.appendChild(hdr);
     pop.appendChild(meterWrap);
@@ -4170,6 +4284,9 @@
     state.detDraftVal = rDraft.valEl;
     state.detSessionVal = rSession.valEl;
     state.detModelVal = rModel.valEl;
+    state.detBucketRow = rBuckets.row;
+    state.detBucketVal = rBuckets.valEl;
+    state.detQuotaRefreshBtn = quotaRefBtn;
     state.detWorkStateRow = rTasks.row;
     state.detWorkStateVal = rTasks.valEl;
 
@@ -4587,6 +4704,10 @@
     state.wasWorking = false;
     state.pollWasWorking = false;
     state.serverCtxTokens = 0;
+    state.serverContextLimit = 0;
+    state.compactionCount = 0;
+    state.compactionSavedTokens = 0;
+    state.contextBuckets = null;
     state.serverCacheTokens = 0;
     state.serverTurnTokens = 0;
     state.serverTotalOutTokens = 0;

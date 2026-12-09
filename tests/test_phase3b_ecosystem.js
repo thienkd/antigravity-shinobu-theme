@@ -323,6 +323,56 @@ describe('F21 — Gói 3B: Đa Ngôn Ngữ, Native Plugin, MCP Controller & Hồ
     assert.equal(clRes[1].result.resources[0].uri, 'ui://agy-theme/studio.html');
   });
 
+  it('F21-T1-06 [v3.7]: hooks.json dùng 5 non-blocking hooks (không đăng ký PreToolUse) & ghi pha hoạt động chuẩn', () => {
+    const hooksJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'hooks.json'), 'utf8'));
+    const pluginHooks = hooksJson['antigravity-shinobu-theme'];
+    assert.equal(pluginHooks.PreToolUse, undefined, 'Không được đăng ký PreToolUse dạng fail-closed');
+    for (const ev of ['SessionStart', 'PreInvocation', 'PostToolUse', 'PostInvocation', 'Stop']) {
+      assert.ok(Array.isArray(pluginHooks[ev]) && pluginHooks[ev].length > 0, `Thiếu hook ${ev}`);
+    }
+
+    const tmp = makeTempDir('agy-v37-hooks-');
+    const activityPath = path.join(tmp, 'hook_activity_state.json');
+    const stateDir = path.join(tmp, 'persona_state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    const cid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const envVars = {
+      ...process.env,
+      AGY_SKIP_DAEMON_SPAWN: '1',
+      AGY_HOOK_STATE_PATH: activityPath,
+      AGY_PERSONA_STATE_DIR: stateDir,
+    };
+
+    const callHook = (payload) =>
+      execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'pre_invocation_hook.js')], {
+        cwd: REPO_ROOT,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        env: envVars,
+        windowsHide: true,
+        timeout: 5000,
+      });
+
+    const cases = [
+      { tool: 'edit_file', expectedPhase: 'coding' },
+      { tool: 'run_command', expectedPhase: 'wrench' },
+      { tool: 'read_file', expectedPhase: 'reading' },
+      { tool: 'grep_search', expectedPhase: 'searching' },
+    ];
+    for (const c of cases) {
+      const out = callHook({ conversationId: cid, hookEventName: 'PostToolUse', toolCall: { name: c.tool } });
+      assert.deepEqual(JSON.parse(out.trim()), {});
+      const stateDoc = JSON.parse(fs.readFileSync(activityPath, 'utf8'));
+      assert.equal(stateDoc.byCid[cid].workPhase, c.expectedPhase);
+    }
+
+    const stopOut = callHook({ conversationId: cid, hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL' });
+    assert.deepEqual(JSON.parse(stopOut.trim()), {});
+    const finalDoc = JSON.parse(fs.readFileSync(activityPath, 'utf8'));
+    assert.equal(finalDoc.byCid[cid].workPhase, 'idle');
+    assert.equal(finalDoc.byCid[cid].reward, 'spin');
+  });
+
   it('F21-T1-05: export_clean_edition.js xuất gói 100% Pure MIT (không chứa fan-art KNY) và biên dịch payload sạch cú pháp', () => {
     const outClean = makeTempDir('agy-clean-ed-');
     execFileSync(

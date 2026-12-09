@@ -13,6 +13,32 @@
         "command": "node ./scripts/pre_invocation_hook.js",
         "timeout": 5
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre_invocation_hook.js",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/pre_invocation_hook.js",
+        "timeout": 2
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/pre_invocation_hook.js",
+        "timeout": 2
+      }
     ]
   }
 }

@@ -143,6 +143,7 @@
   const STORAGE_AUTO_FINISHER = 'agy_auto_finisher_v1';
   const STORAGE_BUBBLE_RADIUS = 'agy_bubble_radius_v1';
   const STORAGE_ECO_BATTERY = 'agy_eco_battery_v1';
+  const STORAGE_CHECK_UPDATES = 'agy_check_updates_v1';
   const STORAGE_UI_LANG = 'agy_ui_lang_v1';
   const STORAGE_WS_PROFILES = 'agy_workspace_profiles_v1';
   const STORAGE_ACTIVE_WS = 'agy_active_workspace_v1';
@@ -388,6 +389,9 @@
       if (typeof syncCfg.ecoBattery === 'boolean') {
         localStorage.setItem(STORAGE_ECO_BATTERY, String(syncCfg.ecoBattery));
       }
+      if (typeof syncCfg.checkUpdates === 'boolean') {
+        localStorage.setItem(STORAGE_CHECK_UPDATES, String(syncCfg.checkUpdates));
+      }
       if (typeof syncCfg.fxDensity === 'number' && Number.isFinite(syncCfg.fxDensity)) {
         localStorage.setItem(STORAGE_FX_DENSITY, String(clampInt(syncCfg.fxDensity, 0, 100, 100)));
       }
@@ -566,6 +570,11 @@
       ? storedEcoBatt !== 'false'
       : (init.ecoBattery !== undefined ? Boolean(init.ecoBattery) : true);
 
+    const storedCheckUpd = safeLsGet(STORAGE_CHECK_UPDATES);
+    const checkUpdates = storedCheckUpd !== null
+      ? storedCheckUpd !== 'false'
+      : (init.checkUpdates !== undefined ? Boolean(init.checkUpdates) : true);
+
     const storedUiLang = safeLsGet(STORAGE_UI_LANG);
     const uiLang = normalizeUiLang((storedUiLang !== null && storedUiLang !== '') ? storedUiLang : (init.uiLang || 'vi'));
 
@@ -620,6 +629,7 @@
       autoFinisher,
       bubbleRadius,
       ecoBattery,
+      checkUpdates,
       uiLang,
       activeWorkspace,
       workspaceProfiles
@@ -906,6 +916,7 @@
       safeLsRemember(STORAGE_AUTO_FINISHER, String(st.autoFinisher));
       safeLsRemember(STORAGE_BUBBLE_RADIUS, String(st.bubbleRadius));
       safeLsRemember(STORAGE_ECO_BATTERY, String(st.ecoBattery));
+      safeLsRemember(STORAGE_CHECK_UPDATES, String(st.checkUpdates !== false));
       safeLsRemember(STORAGE_MASTER_PERSONA, st.masterPersona);
       safeLsRemember(STORAGE_AI_PERSONA_MODE, st.aiPersonaMode);
       safeLsRemember(STORAGE_FOCUS_MODE, String(Boolean(st.focusMode)));
@@ -2455,6 +2466,7 @@
               </button>
             </div>
           </div>
+          <div id="agy-studio-update-banner" style="display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 24px; background: rgba(56, 189, 248, 0.12); border-bottom: 1px solid rgba(56, 189, 248, 0.28); font-size: 12px; color: #e0f2fe; flex-shrink: 0;"></div>
           <div id="agy-theme-modal-body" style="flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;"></div>
         </div>
       `;
@@ -2484,8 +2496,63 @@
 
     backdrop.style.display = 'flex';
     syncModalHeaderLanguage(backdrop);
+    refreshStudioUpdateBanner(backdrop, false);
     const body = backdrop.querySelector('#agy-theme-modal-body');
     renderThemePanels(body);
+  }
+
+  function refreshStudioUpdateBanner(backdropEl, forceCheck = false) {
+    if (!backdropEl) return;
+    const banner = backdropEl.querySelector('#agy-studio-update-banner');
+    if (!banner) return;
+    const base = getNpcDaemonApiBase();
+    if (!base || typeof fetch !== 'function') return;
+    const headers = typeof SEC.authHeaders === 'function' ? SEC.authHeaders() : {};
+    const q = forceCheck ? '?force=1' : '';
+    fetch(`${base}__update_status${q}`, { method: 'GET', headers })
+      .then((r) => (r && r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || !data.updateAvailable || !data.latestVersion || !data.releaseUrl) {
+          banner.style.display = 'none';
+          return;
+        }
+        if (!/^https:\/\/github\.com\/thienkd\/antigravity-shinobu-theme\/releases\/tag\//.test(String(data.releaseUrl))) {
+          banner.style.display = 'none';
+          return;
+        }
+        banner.textContent = '';
+        const msg = document.createElement('span');
+        msg.textContent = `✨ Đã có bản cập nhật mới v${data.latestVersion} (hiện tại v${data.currentVersion || '3.7.0'})`;
+        const actions = document.createElement('span');
+        actions.style.cssText = 'display:inline-flex;align-items:center;gap:8px;flex-shrink:0;';
+        const link = document.createElement('a');
+        link.href = data.releaseUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = 'Xem phát hành ↗';
+        link.style.cssText = 'color:#7dd3fc;font-weight:600;text-decoration:underline;';
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.textContent = 'Bỏ qua';
+        dismissBtn.style.cssText = 'padding:2px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#e2e8f0;font-size:11px;cursor:pointer;';
+        dismissBtn.addEventListener('click', () => {
+          banner.style.display = 'none';
+          const pHeaders = typeof SEC.authHeaders === 'function'
+            ? SEC.authHeaders({ 'Content-Type': 'application/json' })
+            : { 'Content-Type': 'application/json' };
+          fetch(`${base}__update_dismiss`, {
+            method: 'POST',
+            headers: pHeaders,
+            body: JSON.stringify({ version: data.latestVersion })
+          }).catch(() => {});
+        });
+        actions.appendChild(link);
+        actions.appendChild(dismissBtn);
+        banner.appendChild(msg);
+        banner.appendChild(actions);
+        banner.style.display = 'flex';
+      })
+      .catch(() => {});
   }
 
   function renderThemePanels(container) {
@@ -3053,6 +3120,13 @@
                 <span>${esc(tr('ecoL', '🔋 Tự ngưng hạt khi Pin Laptop ≤ 30%'))}</span>
                 <input id="agy-eco-battery-toggle" type="checkbox" ${st.ecoBattery !== false ? 'checked' : ''} style="accent-color: #10b981; cursor: pointer; width: 16px; height: 16px;" />
               </label>
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 10px; background: rgba(11,14,22,0.60); border: 1px solid rgba(255,255,255,0.08); font-size: 12.5px; color: #cbd5e1;">
+                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1;">
+                  <input id="agy-check-updates-toggle" type="checkbox" ${st.checkUpdates !== false ? 'checked' : ''} style="accent-color: #38bdf8; cursor: pointer; width: 16px; height: 16px;" />
+                  <span>🔔 Tự kiểm tra bản phát hành mới (24h)</span>
+                </label>
+                <button id="agy-check-updates-now-btn" type="button" class="agy-studio-btn" style="font-size: 11px; padding: 3px 9px;">Kiểm tra ngay</button>
+              </div>
             </div>
           </div>
 
@@ -3874,6 +3948,20 @@
       });
     }
 
+    const checkUpdToggle = container.querySelector('#agy-check-updates-toggle');
+    if (checkUpdToggle) {
+      checkUpdToggle.addEventListener('change', (e) => {
+        applyTheme({ checkUpdates: Boolean(e.target.checked) });
+      });
+    }
+    const checkUpdNowBtn = container.querySelector('#agy-check-updates-now-btn');
+    if (checkUpdNowBtn) {
+      checkUpdNowBtn.addEventListener('click', () => {
+        const bd = document.getElementById('agy-custom-theme-modal-backdrop');
+        if (bd) refreshStudioUpdateBanner(bd, true);
+      });
+    }
+
     const focusPresetBtn = container.querySelector('#agy-focus-preset-btn');
     if (focusPresetBtn) {
       focusPresetBtn.addEventListener('click', () => {
@@ -4153,6 +4241,7 @@
         autoFinisher: true,
         bubbleRadius: 14,
         ecoBattery: true,
+        checkUpdates: true,
         masterPersona: 'yoriichi',
         aiPersonaMode: getDefaultAiPersonaMode(),
         focusMode: false
@@ -6759,13 +6848,51 @@
     }, 20);
   }
 
+  let customQuotesStore = { states: {}, ambient: [], languages: {} };
+  let customQuotesLoaded = false;
+
+  function loadCustomQuotesFromDaemon() {
+    if (customQuotesLoaded) return;
+    customQuotesLoaded = true;
+    const base = getNpcDaemonApiBase();
+    if (!base || typeof fetch !== 'function') return;
+    const headers = typeof SEC.authHeaders === 'function' ? SEC.authHeaders() : {};
+    fetch(`${base}__custom_quotes`, { method: 'GET', headers })
+      .then((r) => (r && r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data.quotes && typeof data.quotes === 'object') {
+          customQuotesStore = data.quotes;
+        }
+      })
+      .catch(() => {});
+  }
+
   function pickRandomLine(category, currentText, profileOverride) {
+    loadCustomQuotesFromDaemon();
     const prof = profileOverride || getActiveNpcProfile();
     const dialogs = prof.dialogs || {};
     const rawList = dialogs[category] || dialogs.act1 || dialogs.welcome || ['Cố lên nhé! ✨'];
-    const list = Array.isArray(rawList) ? rawList : [String(rawList)];
-    const candidates = list.length > 1 ? list.filter(item => item !== currentText) : list;
-    return candidates[Math.floor(Math.random() * candidates.length)] || list[0];
+    const baseList = Array.isArray(rawList) ? rawList.slice() : [String(rawList)];
+    const lang = getState().uiLang || 'vi';
+    const catKey = String(category || '').toLowerCase();
+    const charKey = String(prof.charId || '').toLowerCase();
+    const langBlock = customQuotesStore.languages && customQuotesStore.languages[lang];
+    const extraPools = [
+      customQuotesStore.states && customQuotesStore.states[catKey],
+      customQuotesStore.states && customQuotesStore.states[charKey],
+      langBlock && langBlock.states && langBlock.states[catKey],
+      langBlock && langBlock.states && langBlock.states[charKey],
+      catKey === 'welcome' ? customQuotesStore.ambient : null
+    ];
+    for (const pool of extraPools) {
+      if (Array.isArray(pool)) {
+        for (const item of pool) {
+          if (typeof item === 'string' && item && !baseList.includes(item)) baseList.push(item);
+        }
+      }
+    }
+    const candidates = baseList.length > 1 ? baseList.filter(item => item !== currentText) : baseList;
+    return candidates[Math.floor(Math.random() * candidates.length)] || baseList[0];
   }
 
   function getNpcDaemonApiBase() {
@@ -7496,6 +7623,13 @@
         mainHit.addEventListener('click', (e) => {
           e.stopPropagation();
           if (compItem && compItem.dataset && compItem.dataset.chibi3dDragging === '1') return;
+          let tapRes = null;
+          if (window.__AGY_KNY_CHIBI_AURA__ && typeof window.__AGY_KNY_CHIBI_AURA__.recordChibiTap === 'function') {
+            tapRes = window.__AGY_KNY_CHIBI_AURA__.recordChibiTap();
+          }
+          if (tapRes && tapRes.pout && !rt.npcCollapsed) {
+            speakShinobuLine(pickRandomLine('pout', '', prof), false);
+          }
           if (window.__AGY_KNY_CHIBI_AURA__ && typeof window.__AGY_KNY_CHIBI_AURA__.castNextComboSkill === 'function') {
             window.__AGY_KNY_CHIBI_AURA__.castNextComboSkill({
               originEl: e.currentTarget,

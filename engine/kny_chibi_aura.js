@@ -2776,6 +2776,13 @@
     l2dLastUpdateAt: 0,
     l2dRectCacheAt: 0,
     l2dRectCache: null,
+    l2dLastActivityAt: 0,
+    l2dTapTimestamps: [],
+    l2dPoutCount: 0,
+    l2dWorkPhase: '',
+    l2dPhaseShownAt: 0,
+    l2dWorkIdleHoldUntil: 0,
+    l2dQuotaLow: false,
 
     // Skill UI state
     uiComposer: null,
@@ -2891,8 +2898,17 @@
     }
   }
 
+  const LIVE2D_SLEEP_IDLE_MS = 300000;
+  const LIVE2D_PHASE_DWELL_MS = 2800;
+  const LIVE2D_WORK_IDLE_HOLD_MS = 2200;
+  const VALID_WORK_PHASES = new Set(['thinking', 'coding', 'wrench', 'reading', 'searching']);
+
   function triggerLive2dReaction(kind, durationMs) {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    state.l2dLastActivityAt = now;
+    if (typeof window !== 'undefined' && window.__AGY_SHINOBU_RT__ && window.__AGY_SHINOBU_RT__.fxFocusPaused && !window.__AGY_SHINOBU_RT__.fxPaused) {
+      window.__AGY_SHINOBU_RT__.fxFocusPaused = false;
+    }
     const normKind = String(kind || 'happy').trim().toLowerCase();
     if (normKind === 'typing' || normKind === 'combo') {
       state.l2dTypingImpulse = 1.0;
@@ -2901,28 +2917,89 @@
     }
     state.l2dReaction = normKind || 'happy';
     state.l2dReactionUntil = now + Math.max(250, Number(durationMs) || 1200);
-    if (state.live2dActive && !state.chibi3dActive && !isMotionPaused()) {
-      updateAndRenderLive2d(now, 1, 0, false);
-      resumeOrPauseAura();
+    if (state.live2dActive && !state.chibi3dActive) {
+      state.l2dEffectiveMood = state.l2dReaction;
+      if (!isMotionPaused()) {
+        updateAndRenderLive2d(now, 1, 0, false);
+        resumeOrPauseAura();
+      }
     }
     return state.l2dReaction;
   }
 
+  function recordChibiTap(nowOverride) {
+    const now = Number.isFinite(nowOverride)
+      ? nowOverride
+      : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    state.l2dLastActivityAt = now;
+    const prevTaps = Array.isArray(state.l2dTapTimestamps) ? state.l2dTapTimestamps : [];
+    const recent6s = prevTaps.filter((t) => now - t <= 6000);
+    recent6s.push(now);
+    const recent4s = recent6s.filter((t) => now - t <= 4000);
+    const shouldPout = state.l2dAiWorking ? recent4s.length >= 3 : recent6s.length >= 5;
+    if (shouldPout) {
+      state.l2dTapTimestamps = [];
+      state.l2dPoutCount = (state.l2dPoutCount || 0) + 1;
+      triggerLive2dReaction('pout', 2600);
+      return { pout: true, poutCount: state.l2dPoutCount, mood: 'pout' };
+    }
+    state.l2dTapTimestamps = recent6s.slice(-10);
+    const mood = state.l2dAiWorking ? 'sweat' : 'happy';
+    triggerLive2dReaction(mood, state.l2dAiWorking ? 1400 : 1200);
+    return { pout: false, poutCount: state.l2dPoutCount || 0, mood };
+  }
+
   function setLive2dWorkState(workObj) {
     if (!workObj || typeof workObj !== 'object') return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const prevWorking = state.l2dAiWorking;
     const prevCrisis = state.l2dInCrisis;
+    const prevPhase = state.l2dWorkPhase;
+    const prevQuotaLow = state.l2dQuotaLow;
     if (typeof workObj.working === 'boolean') {
+      if (prevWorking && !workObj.working) {
+        state.l2dWorkIdleHoldUntil = now + LIVE2D_WORK_IDLE_HOLD_MS;
+      } else if (workObj.working) {
+        state.l2dWorkIdleHoldUntil = 0;
+        state.l2dLastActivityAt = now;
+      }
       state.l2dAiWorking = workObj.working;
     }
     if (typeof workObj.crisis === 'boolean') {
       state.l2dInCrisis = workObj.crisis;
+      if (workObj.crisis) state.l2dLastActivityAt = now;
     }
     if (typeof workObj.bladeHeat === 'number' && Number.isFinite(workObj.bladeHeat)) {
       state.l2dBladeHeat = Math.max(0, Math.min(100, workObj.bladeHeat));
     }
-    if ((prevWorking !== state.l2dAiWorking || prevCrisis !== state.l2dInCrisis) && state.live2dActive && !state.chibi3dActive && !isMotionPaused()) {
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (typeof workObj.quotaLow === 'boolean') {
+      state.l2dQuotaLow = workObj.quotaLow;
+    }
+    if (typeof workObj.workPhase === 'string') {
+      const cleanPhase = workObj.workPhase.trim().toLowerCase();
+      if (!cleanPhase) {
+        state.l2dWorkPhase = '';
+      } else if (VALID_WORK_PHASES.has(cleanPhase)) {
+        if (!state.l2dWorkPhase || state.l2dWorkPhase === cleanPhase || now - (state.l2dPhaseShownAt || 0) >= LIVE2D_PHASE_DWELL_MS) {
+          state.l2dWorkPhase = cleanPhase;
+          state.l2dPhaseShownAt = now;
+        }
+      }
+    } else if (workObj.working === false) {
+      state.l2dWorkPhase = '';
+    }
+    if (typeof workObj.reward === 'string') {
+      const rw = workObj.reward.trim().toLowerCase();
+      if (rw === 'proud' || rw === 'spin' || rw === 'reset_hype') {
+        triggerLive2dReaction(rw === 'reset_hype' ? 'happy' : 'victory', 2800);
+      }
+    }
+    const changed =
+      prevWorking !== state.l2dAiWorking ||
+      prevCrisis !== state.l2dInCrisis ||
+      prevPhase !== state.l2dWorkPhase ||
+      prevQuotaLow !== state.l2dQuotaLow;
+    if (changed && state.live2dActive && !state.chibi3dActive && !isMotionPaused()) {
       updateAndRenderLive2d(now, 1, 0, false);
       resumeOrPauseAura();
     }
@@ -2975,7 +3052,10 @@
         state.live2dCtx.clearRect(0, 0, LIVE2D_W, LIVE2D_H);
       }
       state.live2dMeshActive = false;
-      state.l2dEffectiveMood = 'idle';
+      state.l2dEffectiveMood =
+        (now < state.l2dReactionUntil && state.l2dReaction && state.l2dReaction !== 'idle')
+          ? state.l2dReaction
+          : 'idle';
       return;
     }
 
@@ -2999,10 +3079,14 @@
       mood = state.l2dReaction;
     } else if (state.l2dInCrisis || (state.auraComposer.dataset && state.auraComposer.dataset.agyCrisis === '1')) {
       mood = 'crisis';
-    } else if (state.l2dAiWorking) {
-      mood = 'thinking';
+    } else if (state.l2dAiWorking || (state.l2dWorkIdleHoldUntil > 0 && now < state.l2dWorkIdleHoldUntil)) {
+      mood = VALID_WORK_PHASES.has(state.l2dWorkPhase) ? state.l2dWorkPhase : 'thinking';
     } else if (now - state.l2dLastKeyAt < 1400) {
       mood = state.l2dTypingCombo >= 4 ? 'combo' : 'typing';
+    } else if (state.l2dLastActivityAt > 0 && now - state.l2dLastActivityAt >= LIVE2D_SLEEP_IDLE_MS) {
+      mood = 'sleeping';
+    } else if (state.l2dQuotaLow) {
+      mood = 'sweat';
     }
     state.l2dEffectiveMood = mood;
 
@@ -3094,9 +3178,10 @@
     const meta = state.auraMeta || CHAR_META.shinobu;
     let glowC = `rgba(${meta.rgb1}, 0.42)`;
 
-    if (mood === 'thinking') {
+    if (mood === 'thinking' || mood === 'coding' || mood === 'wrench' || mood === 'reading' || mood === 'searching') {
       // Gentle meditative nod that NEVER overrides or fights horizontal cursor gaze!
-      const thinkBob = Math.sin(now * 0.0036);
+      const bobSpeed = mood === 'coding' ? 0.0062 : (mood === 'wrench' ? 0.0052 : 0.0036);
+      const thinkBob = Math.sin(now * bobSpeed);
       bounceY -= 0.9 + thinkBob * 0.85;
       ty -= 0.9 + thinkBob * 0.85;
       if (pointerIdleMs > 1800) {
@@ -3105,6 +3190,29 @@
       }
       glowR = Math.max(glowR, 7);
       glowC = `rgba(${meta.rgb1}, 0.50)`;
+    } else if (mood === 'sleeping') {
+      const sleepBreath = Math.sin(now * 0.0011);
+      bounceY += 1.6 + sleepBreath * 0.6;
+      ty += 1.6 + sleepBreath * 0.6;
+      sx = 1.0 - sleepBreath * 0.012;
+      sy = 1.0 + sleepBreath * 0.014;
+      state.l2dBlinkAmt = 0.85;
+      glowR = 3;
+      glowC = 'rgba(148, 163, 184, 0.35)';
+    } else if (mood === 'pout') {
+      moodRoll = -0.055 + Math.sin(now * 0.012) * 0.028;
+      rot += moodRoll * 55;
+      bounceY -= 1.2;
+      ty -= 1.2;
+      glowR = 8;
+      glowC = 'rgba(244, 114, 182, 0.58)';
+    } else if (mood === 'sweat') {
+      const shiver = Math.sin(now * 0.016) * 0.018;
+      moodRoll = shiver;
+      rot += shiver * 36;
+      ty += 1.1;
+      glowR = 7;
+      glowC = 'rgba(251, 191, 36, 0.55)';
     } else if (mood === 'typing' || mood === 'combo') {
       const imp = state.l2dTypingImpulse;
       bounceY -= imp * 4.6;
@@ -3236,6 +3344,10 @@
       sy: state.l2dSy || 1,
       aiWorking: Boolean(state.l2dAiWorking),
       inCrisis: Boolean(state.l2dInCrisis),
+      workPhase: state.l2dWorkPhase || '',
+      sleeping: state.l2dEffectiveMood === 'sleeping',
+      poutCount: state.l2dPoutCount || 0,
+      quotaLow: Boolean(state.l2dQuotaLow),
       frameCount: state.l2dFrameCount || 0
     };
   }
@@ -3486,6 +3598,13 @@
     state.l2dLastUpdateAt = 0;
     state.l2dRectCacheAt = 0;
     state.l2dRectCache = null;
+    state.l2dLastActivityAt = 0;
+    state.l2dTapTimestamps = [];
+    state.l2dPoutCount = 0;
+    state.l2dWorkPhase = '';
+    state.l2dPhaseShownAt = 0;
+    state.l2dWorkIdleHoldUntil = 0;
+    state.l2dQuotaLow = false;
     state.auraMode = '';
     state.auraCharId = '';
     state.auraMeta = null;
@@ -3667,6 +3786,9 @@
     state.auraCharId = meta.charId;
     state.auraMeta = meta;
     state.auraScene = createChibiAuraScene(meta.auraMode, meta);
+    if (!state.l2dLastActivityAt) {
+      state.l2dLastActivityAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    }
 
     /**
      * Compute normalized gaze vector [-1..+1] anchored directly at the Chibi's anatomical eye center
@@ -4773,6 +4895,7 @@
     resumeOrPauseAura,
     notifyChibiReaction,
     triggerLive2dReaction,
+    recordChibiTap,
     setLive2dWorkState,
     isChibi2dLiveEnabled,
     setChibi2dLiveEnabled,

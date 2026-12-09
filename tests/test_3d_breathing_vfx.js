@@ -1320,4 +1320,44 @@ describe('F23 — Nhân vật Chibi 3D Cel-Shaded (WebGL2 & Canvas2D Fallback), 
         assert.equal(mEnd.pendingRafs, 0, 'Không được rò rỉ rAF sau teardown toàn hệ thống');
         assert.equal(mEnd.docListeners, 0, 'Không được rò rỉ document listener sau teardown');
     });
+
+    it('F23-T1-05 [v3.7]: triggerLive2dReaction("happy") giữ mood=happy khi fxFocusPaused=true & recordChibiTap() kích hoạt pout khi gõ nhanh', () => {
+        const env = createChibi3dVm({ enableWebGl: false, dpr: 1 });
+        env.win.__AGY_SHINOBU_RT__ = { fxFocusPaused: true, fxPaused: false };
+
+        const composer = env.makeEl('div');
+        composer.className = 'surface-composer';
+        const hitbox = env.makeEl('button');
+        hitbox.className = 'agy-chibi-hitbox';
+        composer.appendChild(hitbox);
+        env.doc.body.appendChild(composer);
+
+        env.aura.mountChibiAura(composer, { fxMode: 'shinobu', live2dEnabled: true, chibi3dEnabled: false }, 'shinobu');
+        env.aura.triggerLive2dReaction('happy', 1500);
+        const st1 = env.aura.getChibi2dLiveState();
+        assert.equal(st1.mood, 'happy', 'Phải giữ l2dEffectiveMood="happy" ngay cả khi fxFocusPaused vừa bật');
+        assert.equal(env.win.__AGY_SHINOBU_RT__.fxFocusPaused, false);
+
+        // 5 lần tap nhanh khi idle -> pout
+        for (let i = 0; i < 4; i++) {
+            const r = env.aura.recordChibiTap(10000 + i * 250);
+            assert.equal(r.pout, false);
+        }
+        const idlePout = env.aura.recordChibiTap(11000);
+        assert.equal(idlePout.pout, true);
+        assert.equal(idlePout.mood, 'pout');
+
+        // 3 lần tap nhanh khi AI đang làm việc -> pout
+        env.aura.setLive2dWorkState({ working: true, workPhase: 'coding' });
+        env.aura.recordChibiTap(20000);
+        env.aura.recordChibiTap(20300);
+        const workPout = env.aura.recordChibiTap(20600);
+        assert.equal(workPout.pout, true);
+        assert.equal(workPout.mood, 'pout');
+        assert.equal(env.aura.getChibi2dLiveState().workPhase, 'coding');
+
+        env.aura.teardown();
+        env.skills.destroy();
+        env.vfx.destroy();
+    });
 });

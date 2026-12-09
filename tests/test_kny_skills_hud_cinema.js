@@ -3336,6 +3336,47 @@ describe('F13: Token HUD, Rèn Hách Đao, Echo Banner & Quân Đoàn Cửu Tr�
     env.clock.advanceBy(6100);
     assert.equal(hud.getHeraldState().visible, false, 'Sau 6s Sứ Giả phải tự thu cánh biến mất');
   });
+
+  it('F13-T1-09 [v3.7]: Dynamic SQLite 512K Context Limit, 4-bucket attribution, Quota bar & 5s Quiet Herald Throttle', () => {
+    env = createKnyVmEnv();
+    const { composer } = env.buildStandardIdeDom();
+    env.loadModules(['agy_security.js', 'kny_semantic_icons.js', 'kny_squad_raid.js', 'kny_token_hud.js']);
+    const hud = env.sandbox.__AGY_TOKEN_HUD__;
+    const bar = hud.mountTokenHud(composer, { fxMode: 'wisteria' }, 'shinobu');
+
+    bar.querySelector('.agy-tok-ctx-pill').click();
+    hud.ingestTelemetrySnapshot({
+      ok: true,
+      cid: 'cid-v37',
+      contextTokens: 256000,
+      contextLimit: 512000,
+      modelName: 'gemini-4-neon',
+      compactionCount: 2,
+      compactionSavedTokens: 48000,
+      contextBuckets: { messages: 60000, replies: 80000, tools: 96000, system: 20000 },
+      quota: { available: true, windows: { gemini5h: { fraction: 0.2, resetTime: null }, geminiWeekly: { fraction: 0.75, resetTime: null } } },
+      isWorking: false,
+    });
+    env.clock.stepRaf(3, 16);
+
+    const barTxt = bar.textContent;
+    assert.ok(barTxt.includes('512.0K'), 'Phải hiển thị giới hạn ngữ cảnh động 512.0K');
+    assert.ok(barTxt.includes('Phân bổ ngữ cảnh:'), 'Popover phải hiển thị hàng Phân bổ ngữ cảnh');
+    assert.ok(barTxt.includes('Tin 60.0K'), 'Phải hiển thị bucket Tin 60.0K');
+    assert.ok(barTxt.includes('Nén 2x (-48.0K)'), 'Phải hiển thị số lần nén & token tiết kiệm');
+    assert.ok(barTxt.includes('Gem 5h:20%'), 'Phải hiển thị tóm tắt hạn mức Gem 5h');
+    assert.ok(barTxt.includes('W:75%'), 'Phải hiển thị tóm tắt hạn mức tuần');
+    assert.ok(bar.querySelector('#agy-tok-quota-refresh'), 'Phải có nút làm mới hạn mức');
+
+    // Kiểm tra Quiet Herald Throttle 5s
+    const s1 = hud.summonKasugaiHerald({ reason: 'first', message: 'Tin 1', force: true });
+    assert.equal(s1.ok, true);
+    const s2 = hud.summonKasugaiHerald({ reason: 'second', message: 'Tin 2' });
+    assert.equal(s2.queued, true);
+    assert.equal(s2.reason, 'quiet_throttle');
+    env.clock.advanceBy(5100);
+    assert.equal(hud.getHeraldState().lastReason, 'second');
+  });
 });
 
 /* ============================================================================
