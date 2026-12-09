@@ -88,21 +88,26 @@
         localStorage.setItem(CHIBI_2D_LIVE_STORAGE_KEY, String(next));
       }
     } catch (_) {}
-    if (next && typeof window !== 'undefined' && window.__AGY_SHINOBU_RT__ && window.__AGY_SHINOBU_RT__.fxPaused) {
-      try {
-        if (typeof window.__AGY_SHINOBU_RT__.toggleFxPause === 'function') {
-          window.__AGY_SHINOBU_RT__.toggleFxPause();
-        } else {
-          window.__AGY_SHINOBU_RT__.fxPaused = false;
-          if (typeof localStorage !== 'undefined') localStorage.setItem(FX_PAUSE_STORAGE_KEY, '0');
-        }
-        const mBtn = typeof document !== 'undefined' ? document.querySelector('#agy-shinobu-npc-wrap [data-npc-act="motion"]') : null;
-        if (mBtn) {
-          mBtn.textContent = '⏸';
-          mBtn.title = 'Tạm dừng hiệu ứng nền';
-          mBtn.setAttribute('aria-label', 'Tạm dừng hiệu ứng nền');
-        }
-      } catch (_) {}
+    if (next && typeof window !== 'undefined' && window.__AGY_SHINOBU_RT__) {
+      if (window.__AGY_SHINOBU_RT__.fxFocusPaused && !window.__AGY_SHINOBU_RT__.fxPaused) {
+        window.__AGY_SHINOBU_RT__.fxFocusPaused = false;
+      }
+      if (window.__AGY_SHINOBU_RT__.fxPaused) {
+        try {
+          if (typeof window.__AGY_SHINOBU_RT__.toggleFxPause === 'function') {
+            window.__AGY_SHINOBU_RT__.toggleFxPause();
+          } else {
+            window.__AGY_SHINOBU_RT__.fxPaused = false;
+            if (typeof localStorage !== 'undefined') localStorage.setItem(FX_PAUSE_STORAGE_KEY, '0');
+          }
+          const mBtn = typeof document !== 'undefined' ? document.querySelector('#agy-shinobu-npc-wrap [data-npc-act="motion"]') : null;
+          if (mBtn) {
+            mBtn.textContent = '⏸';
+            mBtn.title = 'Tạm dừng hiệu ứng nền';
+            mBtn.setAttribute('aria-label', 'Tạm dừng hiệu ứng nền');
+          }
+        } catch (_) {}
+      }
     }
     if (state.themeCfg && typeof state.themeCfg === 'object') {
       state.themeCfg = { ...state.themeCfg, chibi2dLive: next };
@@ -1645,6 +1650,7 @@
   const L2D_ROWS = L2D_GRID_V.length;
   const L2D_VERT_COUNT = L2D_COLS * L2D_ROWS;
   const _svgTextCache = new Map();
+  const _l2dMeshImageCache = new Map();
 
   function smooth01(e0, e1, x) {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0 || 1e-6)));
@@ -1793,7 +1799,7 @@
       }
     }
 
-    function finalizeImageLoad(imgEl, svgDesc, isDirectRaster) {
+    function finalizeImageLoad(imgEl, svgDesc, isDirectRaster, cacheKey) {
       if (rig.disposed) return;
       const nw = imgEl.naturalWidth || imgEl.width || 0;
       const nh = imgEl.naturalHeight || imgEl.height || 0;
@@ -1805,6 +1811,18 @@
       rig.isDirectRaster = Boolean(isDirectRaster);
       populateNonEmptyCells(imgEl);
       rig.ready = true;
+      if (cacheKey) {
+        if (_l2dMeshImageCache.size >= 16) {
+          const oldest = _l2dMeshImageCache.keys().next().value;
+          _l2dMeshImageCache.delete(oldest);
+        }
+        _l2dMeshImageCache.set(cacheKey, {
+          img: imgEl,
+          imgW: nw,
+          imgH: nh,
+          activeCells: new Uint8Array(activeCells)
+        });
+      }
       if (typeof onReady === 'function') {
         try { onReady(rig); } catch (_) {}
       }
@@ -1812,14 +1830,33 @@
 
     function mountImageFromHref(href, svgDesc, isDirectRaster) {
       if (!href || typeof Image !== 'function' || rig.disposed) return;
+      const cacheKey = href.length <= 160 ? href : `${href.length}:${href.slice(0, 64)}:${href.slice(-48)}`;
+      if (_l2dMeshImageCache.has(cacheKey)) {
+        const cached = _l2dMeshImageCache.get(cacheKey);
+        if (cached && cached.img && cached.imgW > 8 && cached.imgH > 8) {
+          rig.img = cached.img;
+          rig.imgW = cached.imgW;
+          rig.imgH = cached.imgH;
+          rig.svgDesc = svgDesc;
+          rig.isDirectRaster = Boolean(isDirectRaster);
+          if (cached.activeCells && cached.activeCells.length === activeCells.length) {
+            activeCells.set(cached.activeCells);
+          }
+          rig.ready = true;
+          if (typeof onReady === 'function') {
+            try { onReady(rig); } catch (_) {}
+          }
+          return;
+        }
+      }
       const img = new Image();
       if (!href.startsWith('data:')) {
         img.crossOrigin = 'anonymous';
       }
-      img.onload = () => finalizeImageLoad(img, svgDesc, isDirectRaster);
+      img.onload = () => finalizeImageLoad(img, svgDesc, isDirectRaster, cacheKey);
       img.src = href;
       if (img.complete && (img.naturalWidth || 0) > 8) {
-        finalizeImageLoad(img, svgDesc, isDirectRaster);
+        finalizeImageLoad(img, svgDesc, isDirectRaster, cacheKey);
       }
     }
 
@@ -3771,6 +3808,10 @@
           }
         })
       : null;
+    if (state.live2dActive && !state.chibi3dActive && state.live2dMeshCtrl && state.live2dMeshCtrl.rig && state.live2dMeshCtrl.rig.ready && !isMotionPaused()) {
+      const nowSync = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      updateAndRenderLive2d(nowSync, 1, 0, false);
+    }
     if (state.chibi3dActive) {
       composer.dataset.chibi3dActive = '1';
       if (typeof composer.setAttribute === 'function') composer.setAttribute('data-chibi-3d-active', '1');

@@ -7150,6 +7150,9 @@
         bottom: 36px;
         right: 116px;
         width: 304px;
+        max-height: calc(100vh - 230px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
         display: flex;
         flex-direction: column;
         gap: 8px;
@@ -7206,6 +7209,12 @@
         border-bottom-color: rgba(250, 204, 21, 0.78);
       }
       .agy-npc-header {
+        position: sticky;
+        top: -10px;
+        z-index: 3;
+        background: var(--npc-surface, rgba(21, 14, 43, 0.96));
+        padding: 4px 0 2px 0;
+        margin-top: -4px;
         display: flex;
         align-items: center;
         justify-content: space-between;

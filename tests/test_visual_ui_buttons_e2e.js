@@ -1229,8 +1229,14 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       const nearLeftOfFaceX = Math.round(composerBox.right - 155);
       const faceLevelY = Math.round(composerBox.top - 36);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: nearLeftOfFaceX, y: faceLevelY });
+      let lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      for (let waitMs = 0; !lookNearLeft.meshActive && waitMs < 1500; waitMs += 60) {
+        await sleep(60);
+        lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      }
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: nearLeftOfFaceX, y: faceLevelY });
       await sleep(220);
-      const lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
       assert.equal(lookNearLeft.meshActive, true, 'Lưới biến dạng 2.5D LiveChibi (meshActive) phải giải mã SVG và kích hoạt thực tế trên canvas');
       assert.equal(
         await cdp.eval(`document.querySelector('.surface-composer')?.getAttribute('data-chibi-live2d-mesh')`),
