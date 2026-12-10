@@ -621,7 +621,7 @@ describe('F16 (R2) — Kiểm thử tĩnh, Build Parity, SVG XSS Guard & Tài s�
 
         it('F16-T3-03 [v3.7.1]: LICENSE thuần MIT, package/plugin đồng bộ version & Antigravity Feature Radar diff chính xác (offline)', () => {
             const licText = fs.readFileSync(path.join(REPO_ROOT, 'LICENSE'), 'utf8').trim();
-            assert.ok(licText.startsWith('MIT License\n'), 'LICENSE phải bắt đầu bằng tiêu đề chuẩn SPDX "MIT License"');
+            assert.ok(/^MIT License\r?\n/.test(licText), 'LICENSE phải bắt đầu bằng tiêu đề chuẩn SPDX "MIT License"');
             assert.equal(licText.includes('IMPORTANT NOTICE REGARDING ARTWORK'), false, 'LICENSE không được nối thêm đoạn miễn trừ fan-art làm hỏng nhận diện MIT của GitHub (đặt ở NOTICE)');
 
             const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));

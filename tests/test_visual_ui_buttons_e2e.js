@@ -1238,9 +1238,17 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
         await sleep(60);
         lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
       }
+      const waitForLive2dGaze = async (predicate, timeoutMs = 1500) => {
+        const deadline = Date.now() + timeoutMs;
+        let state = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+        while (!predicate(state) && Date.now() < deadline) {
+          await sleep(50);
+          state = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+        }
+        return state;
+      };
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: nearLeftOfFaceX, y: faceLevelY });
-      await sleep(220);
-      lookNearLeft = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      lookNearLeft = await waitForLive2dGaze((s) => s && s.meshActive && s.eyeLookX < -0.35 && s.lookX < -0.22);
       let meshDiag = '';
       if (!lookNearLeft.meshActive) {
         meshDiag = ' ' + JSON.stringify(await cdp.eval(`({
@@ -1265,8 +1273,7 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       // Di chuột sang mép phải ngoài mặt Chibi -> mắt và đầu phải xoay sang PHẢI dương
       const rightOfFaceX = Math.min(1432, Math.round(composerBox.right + 45));
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rightOfFaceX, y: faceLevelY });
-      await sleep(220);
-      const lookRight = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      const lookRight = await waitForLive2dGaze((s) => s && s.eyeLookX > 0.35 && s.lookX > 0.22 && s.tx > lookNearLeft.tx + 3.0);
       assert.ok(
         lookRight.eyeLookX > 0.35 && lookRight.lookX > 0.22,
         `Di chuột sang bên phải mặt Chibi phải làm mắt và đầu hướng sang PHẢI dương (eyeLookX=${lookRight.eyeLookX}, lookX=${lookRight.lookX})`
@@ -1276,11 +1283,9 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       // Kiểm chứng nhìn LÊN (trên đỉnh màn hình) vs nhìn XUỐNG (đáy khung soạn thảo)
       const faceCenterX = Math.round(composerBox.right - 46);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: faceCenterX, y: 90 });
-      await sleep(200);
-      const lookUp = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      const lookUp = await waitForLive2dGaze((s) => s && s.eyeLookY < -0.30);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: faceCenterX, y: Math.min(892, Math.round(composerBox.bottom - 6)) });
-      await sleep(200);
-      const lookDown = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      const lookDown = await waitForLive2dGaze((s) => s && s.eyeLookY > 0.25 && s.lookY > lookUp.lookY + 0.40);
       assert.ok(
         lookUp.eyeLookY < -0.30 && lookDown.eyeLookY > 0.25 && lookDown.lookY > lookUp.lookY + 0.40,
         `Di chuột Lên/Xuống phải đổi dấu trục dọc chuẩn xác (up=${lookUp.eyeLookY}/${lookUp.lookY} -> down=${lookDown.eyeLookY}/${lookDown.lookY})`
@@ -1317,16 +1322,15 @@ describe('F24 — Kiểm Thử Thực Chiến E2E Trình Duyệt Chromium Toàn 
       for (const client of sseClients) {
         client.write(`data: ${JSON.stringify({ ...currentTelemetry, cid: activeCid })}\n\n`);
       }
-      await sleep(180);
+      const thinkingMoodState = await waitForLive2dGaze((s) => s && s.mood === 'thinking', 2500);
       assert.equal(
-        await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState().mood`),
+        thinkingMoodState.mood,
         'thinking',
         'Khi SSE báo AI đang suy luận (isWorking: true) thì Chibi 2D phải chuyển sang trạng thái thinking'
       );
       // Ngay cả khi đang ở trạng thái thinking, di chuột sang bên trái mặt Chibi vẫn phải ưu tiên nhìn theo chuột (không bị lắc ngược sang phải)
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: nearLeftOfFaceX, y: faceLevelY });
-      await sleep(200);
-      const thinkingGaze = await cdp.eval(`window.__AGY_KNY_CHIBI_AURA__.getChibi2dLiveState()`);
+      const thinkingGaze = await waitForLive2dGaze((s) => s && s.eyeLookX < -0.30 && s.lookX < -0.18 && s.rot < 0, 1500);
       assert.ok(
         thinkingGaze.eyeLookX < -0.30 && thinkingGaze.lookX < -0.18 && thinkingGaze.rot < 0,
         `Khi mood=thinking vẫn phải ưu tiên nhìn về phía chuột bên trái thay vì lắc ngược (eyeLookX=${thinkingGaze.eyeLookX}, rot=${thinkingGaze.rot})`
