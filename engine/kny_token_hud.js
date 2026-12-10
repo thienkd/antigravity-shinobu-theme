@@ -2734,6 +2734,14 @@
     if (snap.quota && typeof snap.quota === 'object') {
       state.serverQuota = snap.quota;
     }
+    state.serverCacheHitPct = (snap.cache && Number.isFinite(Number(snap.cache.hitPct))) ? Math.round(Number(snap.cache.hitPct)) : -1;
+    state.serverCostUsd = Number.isFinite(Number(snap.sessionCostUsd)) ? Number(snap.sessionCostUsd) : 0;
+    state.serverWeeklyPacing = (snap.weeklyPacing && typeof snap.weeklyPacing === 'object') ? snap.weeklyPacing : null;
+    state.serverGit = (snap.git && typeof snap.git === 'object') ? snap.git : null;
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.setAttribute('data-agy-working', snap.isWorking ? '1' : '0');
+      document.body.setAttribute('data-agy-env', (state.serverGit && state.serverGit.envType) || 'dev');
+    }
     state.serverCacheTokens = cacheTok;
     state.serverTurnTokens = turnTok;
     state.serverTotalOutTokens = outTok;
@@ -3636,6 +3644,10 @@
           if (w.gemini5h) qParts.push(`Gem 5h:${Math.round(w.gemini5h.fraction * 100)}%`);
           if (w.geminiWeekly) qParts.push(`W:${Math.round(w.geminiWeekly.fraction * 100)}%`);
           if (w.claude5h) qParts.push(`3P 5h:${Math.round(w.claude5h.fraction * 100)}%`);
+          if (state.serverWeeklyPacing && state.serverWeeklyPacing.available) {
+            const pTag = state.serverWeeklyPacing.status === 'burning_fast' ? '🔥Nhanh' : state.serverWeeklyPacing.status === 'watch' ? '⚠Theo dõi' : '✓Ổn';
+            qParts.push(`Nhịp7d:${pTag}`);
+          }
           if (qParts.length > 0) qTxt = ` (${qParts.join(' · ')})`;
         }
         const modelName = state.modelLabel || state.serverModelName || 'Tác tử Antigravity';
@@ -3644,7 +3656,8 @@
       if (state.detBucketRow && state.detBucketVal) {
         const b = state.contextBuckets;
         const hasBuckets = Boolean(b && (b.messages > 0 || b.replies > 0 || b.tools > 0 || b.system > 0));
-        if (!hasBuckets && state.compactionCount <= 0) {
+        const hasCockpitExtras = (state.serverCacheHitPct >= 0) || (state.serverGit && state.serverGit.branch);
+        if (!hasBuckets && state.compactionCount <= 0 && !hasCockpitExtras) {
           state.detBucketRow.style.display = 'none';
           setTextIfChanged(state.detBucketVal, '');
         } else {
@@ -3652,6 +3665,15 @@
           const parts = [];
           if (hasBuckets) {
             parts.push(`Tin ${formatCompactTokens(b.messages)} · AI ${formatCompactTokens(b.replies)} · Tool ${formatCompactTokens(b.tools)} · HT ${formatCompactTokens(b.system)}`);
+          }
+          if (state.serverCacheHitPct >= 0) {
+            parts.push(`Cache ${state.serverCacheHitPct}%`);
+          }
+          if (state.serverCostUsd > 0) {
+            parts.push(`~$${state.serverCostUsd.toFixed(3)}`);
+          }
+          if (state.serverGit && state.serverGit.branch) {
+            parts.push(`git:${state.serverGit.branch}`);
           }
           if (state.compactionCount > 0) {
             parts.push(`Nén ${state.compactionCount}x (-${formatCompactTokens(state.compactionSavedTokens)})`);

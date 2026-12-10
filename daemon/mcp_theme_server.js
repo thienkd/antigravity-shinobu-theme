@@ -29,6 +29,10 @@ let isUncOrDevicePath = null;
 let isSafeLocalRegularFile = null;
 let selectFreshestConfigObject = null;
 let sanitizeWorkspaceProfilesStrict = null;
+let cockpitIntel = null;
+try {
+  cockpitIntel = require('./cockpit_intel');
+} catch (_) {}
 try {
   ({
     syncPersonaRuntimeHint,
@@ -672,22 +676,93 @@ function buildForgedThemeFromBytes(buf, mime, customName, fxMode, personaId) {
   };
 }
 
+let cachedAnalyticsSnap = null;
+let cachedAnalyticsAt = 0;
+
+function resolveBrainDirs() {
+  const desktopBrainDir = process.env.AGY_BRAIN_DIR
+    ? path.resolve(process.env.AGY_BRAIN_DIR)
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  const cliBrainDir = process.env.ANTIGRAVITY_CLI_DATA_DIR
+    ? path.join(path.resolve(process.env.ANTIGRAVITY_CLI_DATA_DIR), 'brain')
+    : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+  return { desktopBrainDir, cliBrainDir };
+}
+
+function findLatestConversationId(brainDir) {
+  if (!brainDir || !fs.existsSync(brainDir)) return '';
+  try {
+    let best = '';
+    let bestMtime = 0;
+    for (const e of fs.readdirSync(brainDir, { withFileTypes: true })) {
+      if (!e.isDirectory() || !/^[0-9a-f-]{8,}$/i.test(e.name)) continue;
+      const tr = path.join(brainDir, e.name, '.system_generated', 'logs', 'transcript.jsonl');
+      try {
+        const st = fs.statSync(tr);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          best = e.name;
+        }
+      } catch (_) {}
+    }
+    return best;
+  } catch (_) {
+    return '';
+  }
+}
+
+function buildCockpitSummary(cfg, opts = {}) {
+  const { desktopBrainDir, cliBrainDir } = resolveBrainDirs();
+  const cid = String(opts.cid || '').trim() || findLatestConversationId(desktopBrainDir);
+  const now = Date.now();
+  let analytics = cachedAnalyticsSnap;
+  if (!analytics || opts.forceAnalytics || now - cachedAnalyticsAt > 15000) {
+    analytics = cockpitIntel && typeof cockpitIntel.aggregateUsageHistory === 'function'
+      ? cockpitIntel.aggregateUsageHistory({ desktopBrainDir, cliBrainDir, days: 30 })
+      : { days: 30, heatmap: [], models: [], sources: { desktopTokens: 0, cliTokens: 0 }, totalTokens: 0, totalCostUsd: 0 };
+    cachedAnalyticsSnap = analytics;
+    cachedAnalyticsAt = now;
+  }
+  const wsPath = String(opts.workspacePath || (cfg && cfg.activeWorkspacePath) || '').trim();
+  const git = cockpitIntel && typeof cockpitIntel.readGitContext === 'function' && wsPath
+    ? cockpitIntel.readGitContext(wsPath)
+    : { isGitRepo: false, repoName: '', branch: '', detached: false, isWorktree: false, operation: '', envType: 'dev', envSource: 'default' };
+  const nativeSwarm = cockpitIntel && typeof cockpitIntel.readNativeSwarmState === 'function' && cid
+    ? cockpitIntel.readNativeSwarmState(desktopBrainDir, cid)
+    : { active: false, goal: '', phase: '', progressPct: 0, groups: [], workers: [], source: 'none' };
+  const checklist = cockpitIntel && typeof cockpitIntel.parseChecklistProgress === 'function' && cid
+    ? cockpitIntel.parseChecklistProgress(desktopBrainDir, cid)
+    : { available: false, done: 0, inProgress: 0, pending: 0, total: 0, pct: 0, items: [] };
+  return {
+    cid,
+    git,
+    nativeSwarm,
+    checklist,
+    analytics,
+    swarmPersonaMode: (cfg && cfg.swarmPersonaMode) || 'visual_only',
+  };
+}
+
 async function buildStudioStatePayload() {
   const themesObj = loadThemesRegistry();
   const cfg = readConfig();
   const cdp = await inspectCdpAndDaemonState();
   const themeNames = Object.keys(themesObj);
+
   const activeTheme = (cfg.themeName && (themesObj[cfg.themeName] || cfg.activeForgedTheme?.name === cfg.themeName))
     ? cfg.themeName
     : (themeNames[0] || '');
   const defaultMode = readDefaultAiPersonaMode();
   const effectiveWorkspace = cdp.liveWorkspace || cfg.activeWorkspace || '';
+  const cockpit = buildCockpitSummary(cfg);
   return {
     cdp,
+    cockpit,
     activeConfig: {
       themeName: activeTheme,
       masterPersona: cfg.masterPersona || 'yoriichi',
       aiPersonaMode: normalizeAiPersonaMode(cfg.aiPersonaMode, defaultMode),
+      swarmPersonaMode: ['off', 'visual_only', 'coordinator', 'micro_opt_in'].includes(cfg.swarmPersonaMode) ? cfg.swarmPersonaMode : 'visual_only',
       dimming: typeof cfg.dimming === 'number' ? cfg.dimming : 35,
       fxDensity: typeof cfg.fxDensity === 'number' ? cfg.fxDensity : 100,
       chibiEnabled: cfg.chibiEnabled !== false,
@@ -846,6 +921,26 @@ const STUDIO_APP_TEMPLATE = String.raw`<!DOCTYPE html>
       <button id="ws-bind-btn" type="button">📌 Gắn chủ đề hiện tại</button>
     </div>
     <div id="ws-list" class="ws-chips"></div>
+  </div>
+
+  <div class="card" id="cockpit-v4-card">
+    <div class="sec-lbl" style="display:flex; justify-content:space-between; align-items:center;">
+      <span>⚡ Cockpit v4.0 • Swarm 3-Tier &amp; Heatmap (Zero-CDP)</span>
+      <span id="cockpit-env-pill" class="pill pill-ok">DEV</span>
+    </div>
+    <div id="cockpit-metrics-line" style="font-size:11.5px; color:var(--fg-2); margin-bottom:8px;">30d: 0K tok • Swarm: idle</div>
+    <div id="cockpit-heatmap" style="display:grid; grid-template-columns:repeat(15,1fr); gap:3px; margin-bottom:8px;"></div>
+    <div class="row">
+      <select id="swarm-mode-sel" aria-label="Swarm 3-Tier Persona Sync" style="min-width:155px;">
+        <option value="visual_only">⚔️ Swarm: Visual Roster (0 tok)</option>
+        <option value="coordinator">🎙️ Swarm: Coordinator Voice</option>
+        <option value="micro_opt_in">⚡ Swarm: Worker Micro (Opt-in)</option>
+        <option value="off">🔇 Swarm Persona: Tắt</option>
+      </select>
+      <button id="cockpit-compact-btn" type="button">🗜️ /compact</button>
+      <button id="cockpit-attach-btn" type="button">📎 Attach Summary</button>
+      <button id="cockpit-export-md-btn" type="button">📝 Export MD</button>
+    </div>
   </div>
 
   <div class="card">
@@ -1179,6 +1274,37 @@ const STUDIO_APP_TEMPLATE = String.raw`<!DOCTYPE html>
 
     renderWorkspaceProfiles(cfg.workspaceProfiles, d);
 
+    const cp = data.cockpit || {};
+    const swSel = document.getElementById('swarm-mode-sel');
+    if (swSel && cfg.swarmPersonaMode) swSel.value = cfg.swarmPersonaMode;
+    const envPill = document.getElementById('cockpit-env-pill');
+    if (envPill) {
+      const eType = (cp.git && cp.git.envType) ? String(cp.git.envType).toUpperCase() : 'DEV';
+      envPill.textContent = (cp.git && cp.git.branch) ? (eType + ' · ' + cp.git.branch) : eType;
+    }
+    const mLine = document.getElementById('cockpit-metrics-line');
+    if (mLine) {
+      const totK = Math.round(((cp.analytics && cp.analytics.totalTokens) || 0) / 1000);
+      const costUsd = ((cp.analytics && cp.analytics.totalCostUsd) || 0).toFixed(2);
+      const swTxt = (cp.nativeSwarm && cp.nativeSwarm.active)
+        ? (cp.nativeSwarm.workers.length + ' workers (' + cp.nativeSwarm.progressPct + '%)')
+        : 'idle';
+      mLine.textContent = '30d: ' + totK + 'K tok (~$' + costUsd + ') • Swarm: ' + swTxt;
+    }
+    const hmBox = document.getElementById('cockpit-heatmap');
+    if (hmBox && cp.analytics && Array.isArray(cp.analytics.heatmap)) {
+      hmBox.textContent = '';
+      const colors = ['rgba(148,163,184,0.16)', 'rgba(45,212,191,0.32)', 'rgba(45,212,191,0.58)', 'rgba(56,189,248,0.78)', '#c084fc'];
+      cp.analytics.heatmap.forEach((cell) => {
+        const sq = document.createElement('div');
+        sq.style.height = '8px';
+        sq.style.borderRadius = '2px';
+        sq.style.background = colors[Math.max(0, Math.min(4, Number(cell.level) || 0))];
+        sq.title = cell.date + ': ' + cell.tokens + ' tok';
+        hmBox.appendChild(sq);
+      });
+    }
+
     const grid = document.getElementById('themes-grid');
     if (grid && Array.isArray(data.themes)) {
       grid.textContent = '';
@@ -1377,6 +1503,52 @@ const STUDIO_APP_TEMPLATE = String.raw`<!DOCTYPE html>
     });
   });
 
+  const _swModeSel = document.getElementById('swarm-mode-sel');
+  if (_swModeSel) {
+    _swModeSel.addEventListener('change', async () => {
+      try {
+        const res = await callTool('set_persona', {
+          personaQuery: (state && state.activeConfig && state.activeConfig.masterPersona) || 'yoriichi',
+          swarmPersonaMode: _swModeSel.value
+        });
+        if (res && res.structuredContent) render(res.structuredContent);
+        showToast('✓ Swarm Sync: ' + _swModeSel.value);
+      } catch (err) {
+        showToast('Lỗi cập nhật Swarm Sync: ' + (err && err.message ? err.message : err), true);
+      }
+    });
+  }
+  const _cpCompactBtn = document.getElementById('cockpit-compact-btn');
+  if (_cpCompactBtn) {
+    _cpCompactBtn.addEventListener('click', () => {
+      rpcSend('ui/message', { role: 'user', content: [{ type: 'text', text: '/compact' }] }).catch(() => {});
+      showToast('🗜️ Đã gửi /compact qua cầu nối MCP App!');
+    });
+  }
+  const _cpAttachBtn = document.getElementById('cockpit-attach-btn');
+  if (_cpAttachBtn) {
+    _cpAttachBtn.addEventListener('click', () => {
+      const cp = (state && state.cockpit) || {};
+      const txt = '[Cockpit Summary] Theme=' + ((state && state.activeConfig && state.activeConfig.themeName) || '') +
+        ', 30dTokens=' + ((cp.analytics && cp.analytics.totalTokens) || 0) +
+        ', Branch=' + ((cp.git && cp.git.branch) || 'n/a') +
+        ', Swarm=' + ((cp.nativeSwarm && cp.nativeSwarm.active) ? cp.nativeSwarm.workers.length + 'w' : 'idle');
+      rpcSend('ui/update-model-context', { content: [{ type: 'text', text: txt }] }).catch(() => {});
+      showToast('📎 Đã đính kèm tóm tắt Cockpit vào ngữ cảnh phiên!');
+    });
+  }
+  const _cpExportBtn = document.getElementById('cockpit-export-md-btn');
+  if (_cpExportBtn) {
+    _cpExportBtn.addEventListener('click', async () => {
+      try {
+        const res = await callTool('export_session_markdown', { redactPii: true });
+        showToast('✓ ' + (extractFirstText(res) || 'Đã xuất Markdown'));
+      } catch (err) {
+        showToast('Lỗi xuất Markdown: ' + (err && err.message ? err.message : err), true);
+      }
+    });
+  }
+
   document.getElementById('doctor-fix-btn').addEventListener('click', async () => {
     showToast('⏳ Đang cấu hình shortcut CDP & khởi chạy Daemon…');
     try {
@@ -1532,6 +1704,11 @@ const TOOLS = Object.freeze([
           type: 'string',
           enum: ['off', 'subtle', 'roleplay'],
           description: 'Optional AI response persona mode ("off", "subtle", "roleplay").'
+        },
+        swarmPersonaMode: {
+          type: 'string',
+          enum: ['off', 'visual_only', 'coordinator', 'micro_opt_in'],
+          description: 'Optional Swarm 3-Tier Persona Sync mode ("visual_only" = 0 tokens, "coordinator" = squad narration, "micro_opt_in" = worker micro-persona excluding monitor/narrator).'
         }
       },
       required: ['personaQuery']
@@ -1593,6 +1770,46 @@ const TOOLS = Object.freeze([
       properties: {
         autoFix: { type: 'boolean', description: 'When true, runs non-admin shortcut patching and wakes the background daemon.' }
       }
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } }
+  },
+  {
+    name: 'get_telemetry_snapshot',
+    title: 'Cockpit Telemetry & 30-Day Analytics',
+    description: 'Read live Cockpit intelligence: 30-day Desktop + CLI Activity Heatmap, per-model cost & cache metrics, Zero-Git branch/worktree/env safety state, Native /swarm plan.json+view.json roster, and task.md checklist progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cid: { type: 'string', description: 'Optional conversation UUID (defaults to latest active conversation).' },
+        workspacePath: { type: 'string', description: 'Optional local workspace path for Git branch/worktree/env inspection.' }
+      }
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } }
+  },
+  {
+    name: 'export_session_markdown',
+    title: 'Export Session to Clean Markdown',
+    description: 'Export the active or specified Antigravity conversation from transcript.jsonl to clean Markdown with optional automatic PII redaction.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cid: { type: 'string', description: 'Optional conversation UUID (defaults to latest).' },
+        redactPii: { type: 'boolean', description: 'When true (default), masks OS home directory and conversation UUIDs.' }
+      }
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } }
+  },
+  {
+    name: 'install_theme_pack',
+    title: 'Install .agytheme v3.0 / v2.0 Pack',
+    description: 'Verify and install a local .agytheme v3.0 or v2.0 theme bundle (with prototype-pollution & schema validation) and optionally activate its first theme.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        packPath: { type: 'string', description: 'Absolute local path to a .agytheme JSON package.' },
+        activateFirst: { type: 'boolean', description: 'Activate the first theme in the pack immediately after installation.' }
+      },
+      required: ['packPath']
     },
     _meta: { ui: { visibility: ['model', 'app'] } }
   }
@@ -1680,6 +1897,9 @@ async function handleToolCall(name, rawArgs) {
     const pPatch = { masterPersona: matched.id, userAvatar: '' };
     const reqMode = normalizeAiPersonaMode(args.aiPersonaMode, '');
     if (reqMode) pPatch.aiPersonaMode = reqMode;
+    if (['off', 'visual_only', 'coordinator', 'micro_opt_in'].includes(String(args.swarmPersonaMode || ''))) {
+      pPatch.swarmPersonaMode = String(args.swarmPersonaMode);
+    }
     writeConfig(pPatch);
     ensureDaemonAwakeSync();
     const studio = await buildStudioStatePayload();
@@ -1879,6 +2099,78 @@ async function handleToolCall(name, rawArgs) {
     return {
       content: [{ type: 'text', text: guidance }],
       structuredContent: { cdp, studio }
+    };
+  }
+
+  if (name === 'get_telemetry_snapshot') {
+    const cfg = readConfig();
+    const cockpit = buildCockpitSummary(cfg, { cid: args.cid, workspacePath: args.workspacePath, forceAnalytics: true });
+    const cdp = await inspectCdpAndDaemonState();
+    const summary = `Cockpit v${PLUGIN_VERSION}: 30d=${Math.round((cockpit.analytics.totalTokens || 0) / 1000)}K tok (~$${(cockpit.analytics.totalCostUsd || 0).toFixed(3)}) | Git=${cockpit.git.branch || 'none'} (${cockpit.git.envType}) | Swarm=${cockpit.nativeSwarm.active ? cockpit.nativeSwarm.workers.length + 'w ' + cockpit.nativeSwarm.progressPct + '%' : 'idle'} | Checklist=${cockpit.checklist.done}/${cockpit.checklist.total}`;
+    return {
+      content: [{ type: 'text', text: summary }],
+      structuredContent: { cockpit, cdp }
+    };
+  }
+
+  if (name === 'export_session_markdown') {
+    const { desktopBrainDir } = resolveBrainDirs();
+    const cid = String(args.cid || '').trim() || findLatestConversationId(desktopBrainDir);
+    if (!cid || !cockpitIntel || typeof cockpitIntel.exportConversationMarkdown !== 'function') {
+      return { isError: true, content: [{ type: 'text', text: 'Không tìm thấy phiên hội thoại để xuất Markdown.' }] };
+    }
+    const res = cockpitIntel.exportConversationMarkdown(desktopBrainDir, cid, { redact: args.redactPii !== false });
+    if (!res.ok) {
+      return { isError: true, content: [{ type: 'text', text: res.error || 'Không thể xuất Markdown.' }] };
+    }
+    return {
+      content: [{ type: 'text', text: `Đã xuất ${res.turns} lượt hội thoại (${res.markdown.length} ký tự, ẩn PII=${args.redactPii !== false}).` }],
+      structuredContent: res
+    };
+  }
+
+  if (name === 'install_theme_pack') {
+    const rawPath = String(args.packPath || '').trim();
+    const blocked = typeof isUncOrDevicePath === 'function' ? isUncOrDevicePath(rawPath) : (!rawPath || rawPath.startsWith('\\\\') || rawPath.startsWith('//'));
+    const regular = typeof isSafeLocalRegularFile === 'function' ? isSafeLocalRegularFile(rawPath) : (!blocked && fs.existsSync(rawPath) && fs.lstatSync(rawPath).isFile() && !fs.lstatSync(rawPath).isSymbolicLink());
+    if (!rawPath || blocked || !regular) {
+      return { isError: true, content: [{ type: 'text', text: 'Đường dẫn gói .agytheme không hợp lệ hoặc bị chặn (chỉ chấp nhận tệp cục bộ thông thường).' }] };
+    }
+    const st = fs.statSync(rawPath);
+    if (st.size <= 0 || st.size > 25 * 1024 * 1024) {
+      return { isError: true, content: [{ type: 'text', text: 'Kích thước gói .agytheme vượt giới hạn 25 MB.' }] };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(rawPath, 'utf8').replace(/^\uFEFF/, ''));
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: `JSON không hợp lệ: ${err.message}` }] };
+    }
+    if (!cockpitIntel || typeof cockpitIntel.normalizeAgyThemeV3Pack !== 'function') {
+      return { isError: true, content: [{ type: 'text', text: 'Thiếu bộ kiểm duyệt .agytheme v3.0.' }] };
+    }
+    const norm = cockpitIntel.normalizeAgyThemeV3Pack(parsed);
+    if (!norm.ok) {
+      return { isError: true, content: [{ type: 'text', text: `Gói bị từ chối: ${norm.error}` }] };
+    }
+    const packDir = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-shinobu-theme', 'packs', norm.pack.id);
+    const outPackFile = path.join(packDir, 'pack.json');
+    fs.mkdirSync(packDir, { recursive: true });
+    fs.writeFileSync(outPackFile, JSON.stringify(norm.pack, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (args.activateFirst && norm.pack.themes[0]) {
+      const first = norm.pack.themes[0];
+      writeConfig({
+        themeName: first.name,
+        bubbleName: first.name,
+        dimming: first.defaultDimming,
+        activeForgedTheme: first
+      });
+      ensureDaemonAwakeSync();
+    }
+    const studio = await buildStudioStatePayload();
+    return {
+      content: [{ type: 'text', text: `Đã cài đặt gói .agytheme "${norm.pack.name}" (${norm.pack.themes.length} chủ đề, sha256=${norm.pack.sha256.slice(0, 12)}).` }],
+      structuredContent: { pack: norm.pack, studio }
     };
   }
 

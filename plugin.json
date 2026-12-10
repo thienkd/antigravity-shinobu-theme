@@ -1,8 +1,8 @@
 {
   "name": "antigravity-shinobu-theme",
-  "displayName": "Antigravity Shinobu & Multiverse Theme Studio",
-  "version": "3.7.1",
-  "description": "Enterprise-hardened 120fps Live Wallpaper, 3D Breathing VFX, Hashira Subagent Swarm HUD, OKLCH Theme Forge & Zero-Dep MCP Controller for Google Antigravity IDE.",
+  "displayName": "Cockpit & Multiverse Theme Studio",
+  "version": "4.0.0",
+  "description": "Unified Agentic IDE Cockpit & 120fps Zero-Live-Blur 3D Theme Studio: 4-bucket SQLite Context, Cache Hit %, 7-day Quota Pacing, 30-day Heatmap, Zero-Git Branch Pill, Swarm 3-Tier Sync, Markdown Export, Live2D/3D VFX & .agytheme v3.0.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "thienkd",
@@ -13,9 +13,21 @@
     "type": "git",
     "url": "https://github.com/thienkd/antigravity-shinobu-theme.git"
   },
+  "keywords": [
+    "cockpit",
+    "telemetry",
+    "context",
+    "quota",
+    "swarm",
+    "theme",
+    "oklch",
+    "live2d",
+    "privacy-shield",
+    "zero-dependency"
+  ],
   "suggestedPrompts": [
     "Đổi giao diện sang Nham Trụ Gyomei và bật chế độ Tập trung sâu",
-    "Mở bảng điều khiển giao diện ở khung bên phải và chẩn đoán kết nối CDP",
-    "Gắn chủ đề Thủy Trụ Giyu làm hồ sơ riêng cho thư mục dự án hiện tại"
+    "Mở bảng điều khiển Cockpit & Theme Studio để xem Heatmap 30 ngày, Swarm 3 tầng và chẩn đoán CDP",
+    "Xuất phiên trò chuyện hiện tại ra Markdown sạch có ẩn PII"
   ]
 }

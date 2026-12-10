@@ -4,8 +4,8 @@
 
 | Version | Supported | Runtime Requirement |
 | :--- | :---: | :--- |
-| `3.7.x` (`main`) | ✅ Yes | Node.js `>= 22.0.0` (Zero NPM Dependencies) |
-| `< 3.7` | ❌ No | Upgrade to latest `main` |
+| `4.0.x` (`main`) | ✅ Yes | Node.js `>= 22.0.0` (Zero NPM Dependencies) |
+| `< 4.0` | ❌ No | Upgrade to latest `main` |
 
 ---
 
@@ -16,7 +16,9 @@ Because **Antigravity Custom Theme Engine** integrates with the desktop IDE via 
 ### 1. Zero Supply-Chain Surface & Scoped Local-First Network Policy
 - **Zero `node_modules`**: Both the daemon, MCP controller, and build toolchain use **100% built-in Node.js modules** (`fs`, `http`, `https`, `crypto`, `path`, `os`, `child_process`, `node:sqlite`), eliminating third-party NPM supply-chain attacks.
 - **Renderer Strictly Offline**: The injected renderer payload never makes outbound HTTP/WebSocket connections to the public internet.
-- **Scoped Read-Only Release Check (Configurable / Disableable)**: The local daemon communicates exclusively over `127.0.0.1` except for an optional, read-only HTTPS GET request to `https://api.github.com/repos/thienkd/antigravity-shinobu-theme/releases/latest` (rate-limited to once every 24 hours, strict semver & URL allowlist validation, never downloading or executing remote code). Set `"checkUpdates": false` in `theme_config.json` or export `AGY_DISABLE_UPDATE_CHECK=1` to run 100% offline with zero outbound requests.
+- **Scoped Read-Only Release Check (Configurable / Disableable)**: The local daemon communicates exclusively over `127.0.0.1` except for an optional, read-only HTTPS GET request to `https://api.github.com/repos/thienkd/antigravity-shinobu-theme/releases/latest` (rate-limited to once every 24 hours, strict semver & URL allowlist validation, never downloading or executing remote code). Set `"checkUpdates": false` in `theme_config.json` or export `AGY_DISABLE_UPDATE_CHECK=1` or `AGY_OFFLINE_ONLY=1` to run 100% offline with zero outbound requests.
+- **Native Sidecar & Proxy Isolation**: Both `mcp_config.json` and `sidecars/cockpit/sidecar.json` set `NODE_USE_ENV_PROXY=0` so corporate proxy variables cannot intercept `127.0.0.1` loopback endpoints.
+- **Swarm 3-Tier Persona Guard**: System Swarm roles (`monitor*`, `narrator*`) are hard-excluded from persona injection regardless of user settings; worker micro-persona (Tier C, opt-in) enforces strict literal locks on `@mention`, `[done]`, `[checkpoint]`, `#seq`, code, and paths.
 - **CI-Only Compatibility Radar**: Upstream Antigravity API/documentation monitoring (`.github/workflows/agy-radar.yml`) runs strictly inside GitHub Actions and never executes on end-user machines.
 
 ### 2. Loopback HTTP Server Hardening (`daemon/theme_daemon.js`)

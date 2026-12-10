@@ -1708,13 +1708,35 @@
         color: ${bubbleTextColor} !important;
       }
 
-      /* Double-Border Input Composer */
+      /* Double-Border Input Composer + v4.0 Working Activity Border Beam (0% GPU when idle, Zero Live Blur) */
+      @keyframes agyWorkingBeamPulse {
+        0%, 100% { box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5), 0 0 14px ${bubbleGlow}; }
+        50%      { box-shadow: 0 6px 26px rgba(0, 0, 0, 0.54), 0 0 24px ${bubbleTheme.primary || '#38bdf8'}, 0 0 8px ${bubbleGlow}; }
+      }
       .surface-composer {
         background: ${inputOuterBorder} !important;
         border-radius: 16px !important;
         padding: 1.5px !important;
         box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5), 0 0 14px ${bubbleGlow} !important;
         position: relative !important;
+      }
+      body[data-agy-working="1"] .surface-composer {
+        animation: agyWorkingBeamPulse 2.4s ease-in-out infinite;
+      }
+      body[data-agy-working="1"] [data-testid="sidebar-split"] [aria-current="page"] {
+        border-left: 2px solid ${bubbleTheme.primary || '#38bdf8'} !important;
+      }
+      body[data-agy-env="prod"]::before {
+        content: ""; position: fixed; top: 0; left: 0; right: 0; height: 2px;
+        background: #ef4444; z-index: 99990; pointer-events: none;
+      }
+      body[data-agy-env="staging"]::before {
+        content: ""; position: fixed; top: 0; left: 0; right: 0; height: 2px;
+        background: #f59e0b; z-index: 99990; pointer-events: none;
+      }
+      /* Peaceful Coexistence with sibling plugins (never occlude management pages) */
+      [data-agy-management-page] {
+        visibility: visible !important;
       }
 
       .surface-composer-card {

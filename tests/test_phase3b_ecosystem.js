@@ -162,7 +162,7 @@ describe('F21 — Gói 3B: Đa Ngôn Ngữ, Native Plugin, MCP Controller & Hồ
     const pluginJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
     const allowedTopFields = new Set([
       'name', 'description', 'logo', 'suggestedPrompts', 'displayName',
-      'version', 'author', 'homepage', 'repository', 'disabled'
+      'version', 'author', 'homepage', 'repository', 'disabled', 'keywords'
     ]);
     for (const k of Object.keys(pluginJson)) {
       assert.equal(allowedTopFields.has(k), true, `plugin.json chứa trường top-level không hợp lệ: ${k}`);
@@ -286,9 +286,12 @@ describe('F21 — Gói 3B: Đa Ngôn Ngữ, Native Plugin, MCP Controller & Hồ
 
     assert.equal(responses.length, 10);
     assert.equal(responses[0].result.protocolVersion, '2025-06-18');
-    assert.equal(responses[1].result.tools.length, 7);
+    assert.equal(responses[1].result.tools.length, 10);
     const studioTool = responses[1].result.tools.find((t) => t.name === 'open_theme_studio');
     assert.equal(studioTool._meta.ui.resourceUri, 'ui://agy-theme/studio.html');
+    assert.ok(responses[1].result.tools.some((t) => t.name === 'get_telemetry_snapshot'));
+    assert.ok(responses[1].result.tools.some((t) => t.name === 'export_session_markdown'));
+    assert.ok(responses[1].result.tools.some((t) => t.name === 'install_theme_pack'));
 
     assert.equal(responses[2].result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(responses[2].result.contents[0].text.includes('Onboarding Doctor'));

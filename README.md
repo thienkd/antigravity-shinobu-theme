@@ -1,28 +1,27 @@
-# 👑 Antigravity Custom Theme Engine v3.7 — Kimetsu no Yaiba 3D VFX & Native Plugin Edition
+# 👑 Antigravity Unified Cockpit & Multiverse 3D Theme Studio v4.0
 
-[![Version](https://img.shields.io/badge/version-3.7.1-f59e0b.svg)](#)
+[![Version](https://img.shields.io/badge/version-4.0.0-f59e0b.svg)](#)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-10b981.svg)](#)
 [![Dependencies](https://img.shields.io/badge/dependencies-0%20(Zero%20NPM)-38bdf8.svg)](SECURITY.md)
-[![Plugin](https://img.shields.io/badge/Antigravity%202.39%2B-Native%20Plugin%20%2B%20MCP-ec4899.svg)](plugin.json)
+[![Plugin](https://img.shields.io/badge/Antigravity%202.39%2B-Native%20Plugin%20%2B%20Sidecar%20%2B%20MCP-ec4899.svg)](plugin.json)
 [![Security](https://img.shields.io/badge/security-Enterprise%20Hardened-a855f7.svg)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/code%20license-MIT-fef08a.svg)](LICENSE)
 
-Hệ thống tùy biến giao diện **Live Wallpaper WebP 60/120fps**, **60 Thức Hơi Thở 3D Micro-WebGL2**, **Động cơ Đo Ngữ Cảnh SQLite 512K + Hạn Mức `agy usage`**, **Quân Đoàn Cửu Trụ (Subagent • Swarm • Workflow)**, **Đa Ngôn Ngữ (`VI` / `EN` / `日本語`)**, **Hồ Sơ Theo Dự Án** và **Zero-Dep MCP Controller** chuẩn **Antigravity 2.39+ Native Plugin**.
+Công cụ hợp nhất toàn diện cho **Google Antigravity 2.39+**: kết hợp **Buồng Lái Phân Tích Thời Gian Thực (SQLite 512K Context 4-nhóm • Cache Hit % & Cảnh báo tụt cache • Nhịp hạn mức tuần 7 ngày • Heatmap 30 ngày Desktop+CLI • Nhánh Git/Worktree không cần cài `git` • Swarm 3 Tầng đọc `plan.json`+`view.json` • Xuất Markdown ẩn PII • Native Sidecar)** cùng **Động Cơ Thị Giác 120fps Zero-Live-Blur (16 chủ đề 4K • 60 Thức Hơi Thở 3D WebGL2 • Chibi Live2D/3D • Viền sáng khung chat khi AI làm việc • Bio-Audio `0 KB` • Khiên Che Mật • Lò Rèn OKLCH & `.agytheme v3.0`)**.
 
 ---
 
-## 🌏 English Executive Summary (v3.7.1 Highlights)
+## 🌏 English Executive Summary (v4.0.0 Unified Edition)
 
-**Antigravity Custom Theme Engine v3.7.1** transforms Google Antigravity IDE 2.39+ into a **60/120fps** glassmorphic cockpit with zero NPM dependencies:
+**Cockpit & Multiverse Theme Studio v4.0.0** unifies all visual superpowers with zero-CDP Agentic IDE Cockpit intelligence in **one zero-dependency plugin**:
 
-- **Antigravity 2.39+ Dynamic SQLite Context & Quota Engine**: Reads active conversation `contextLimit` (`512K` / `256K`) directly via built-in `node:sqlite`, breaks context down into **4 buckets** (`Messages` / `Replies` / `Tools` / `System`), tracks `/compact` token savings, and surfaces live `agy usage` (`5h` / `weekly`) quota warnings.
-- **Native Antigravity Plugin, 5 Non-Blocking Hooks & Zero-Dep Stdio MCP Server (`plugin.json`, `mcp_config.json`, `hooks.json`)**: Switch themes, personas, Deep Focus mode, or forge OKLCH themes from local images directly via natural-language chat commands or the Side-Pane **Theme Studio MCP App** (with 1-Click **CDP Onboarding Doctor**). Uses 5 safe non-gating hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) — never intercepting `PreToolUse`.
-- **Interactive Chibi Live2D + Pose / Pout / Sleep Scheduler & `custom-quotes.json`**: Real-time eye tracking, contextual idle poses, tool-burst reactions, and user-customizable quote banks.
-- **Multilingual 5-Tab WAI-ARIA Studio (`< 8 KB` `agy_i18n.js`)**: Instant live switching between **Vietnamese (`VI`)**, **English (`EN`)**, and **Japanese (`日本語`)**, plus automatic **Workspace-Aware Theme Profiles** applied at `SessionStart`.
-- **16 Built-in Themes & 18 Multiverse Personas**: Full *Kimetsu no Yaiba* roster (Ubuyashiki Royal Estate, all 9 Hashira, 4 main slayers) + 2 minimalist classics + **Clean Edition Exporter (`npm run export:clean`)** for 100% pure-MIT enterprise builds.
-- **Sukitōru Sekai (Zero Live Blur), 60 Breathing Forms 3D VFX & Bio-Acoustic WebAudio**: Pre-baked offscreen glass, `0% GPU` background window throttling, Crimson Red Blade (`赫刀`), 0 KB Japanese Koto/Furin completion chimes, and Circadian Retinal Guard.
-- **1-Click Privacy Shield (`Alt+Shift+P`) & 15s Auto-Showcase Director (`Alt+Shift+C`)**: Non-destructive redaction of workspace names, file trees, and chat history for safe screen recording.
-- **Enterprise Defense-in-Depth & Automated Antigravity Feature Radar**: Zero `node_modules`, `127.0.0.1` Host Pinning, **256-bit Ephemeral Closure Token** (`X-Agy-Token`), SHA-256 payload hot-reload dedup, optional disableable release check (`AGY_DISABLE_UPDATE_CHECK=1`), and weekly CI-only upstream Antigravity API radar (`.github/workflows/agy-radar.yml`). See [`SECURITY.md`](SECURITY.md).
+- **Zero-CDP Cockpit Intelligence (`daemon/cockpit_intel.js`, 10 MCP Tools, Native Sidecar `sidecars/cockpit/sidecar.json`)**:
+  - **Context 4-Bucket Forensics & Native `/compact`**: Reads `512K`/`256K` limits via `node:sqlite`, breaks context into `Messages/Replies/Tools/System`, tracks compaction savings, and triggers `/compact` cleanly via official MCP App `ui/message` (`app.sendMessage`) + `ui/update-model-context`.
+  - **Cache Hit Rate %, Cache-Drop Alert, Local Cost & 30-Day Desktop+CLI Heatmap**: Detects short-interval cache drops, estimates local session cost, and aggregates 30-day Desktop + `agy` CLI activity right inside the Side-Pane Studio.
+  - **7-Day Weekly Quota Pacing & Zero-Git Branch/Worktree Guard**: Compares `agy usage` weekly remaining quota against linear 7-day pacing (`ahead`/`watch`/`burning_fast`), reads `.git/HEAD` & worktrees directly via `node:fs` (works without `git`), and activates `prod`/`staging` safety top rails.
+  - **Swarm 3-Tier Persona Sync (`plan.json` + `view.json`)**: Syncs native `/swarm` workers directly into the Hashira Squad Raid HUD (Tier A 0 tokens, Tier B Coordinator narration, Tier C opt-in worker micro-persona hard-excluding `monitor*` & `narrator*`).
+  - **1-Click PII-Redacted Markdown Session Exporter & `.agytheme v3.0` Pack Loader**: Export `transcript.jsonl` to clean Markdown (`export_session_markdown` / `/__export_md`) and install verified `.agytheme v3.0 / v2.0` packs (`install_theme_pack`).
+- **120fps Zero-Live-Blur Visual Engine**: Working Composer Border Beam, Active Sidebar Session Pulse, 16 themes + 18 Multiverse Personas, 60 Breathing Forms 3D WebGL2 VFX, Interactive Live2D/3D Chibi, 0 KB Bio-Acoustic Koto/Furin, 1-Click Privacy Shield (`Alt+Shift+P`), 15s Auto-Showcase (`Alt+Shift+C`), peaceful coexistence (`[data-agy-management-page]` preserved), and **Clean Edition Exporter (`npm run export:clean`)** for 100% pure-MIT Marketplace builds.
 
 ---
 

@@ -4,7 +4,10 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/daemon/mcp_theme_server.js"
-      ]
+      ],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
     }
   }
 }

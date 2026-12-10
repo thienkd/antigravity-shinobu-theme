@@ -163,7 +163,7 @@ function collectFilesRecursive(absDir, relPrefix) {
 
 describe('F16 (R2) — Kiểm thử tĩnh, Build Parity, SVG XSS Guard & Tài sản', () => {
     describe('Tier 1 — Phủ Tính Năng R2 & Cấu trúc Tài sản', () => {
-        it('F16-T1-01: Kiểm tra cú pháp node --check cho 22 tệp lõi (daemon/, engine/, scripts/) và toàn bộ tests/**/*.js', () => {
+        it('F16-T1-01: Kiểm tra cú pháp node --check cho toàn bộ tệp lõi (daemon/, engine/, scripts/) và toàn bộ tests/**/*.js', () => {
             const targetDirs = ['daemon', 'engine', 'scripts'];
             const coreJsFiles = [];
             for (const dir of targetDirs) {
@@ -174,11 +174,11 @@ describe('F16 (R2) — Kiểm thử tĩnh, Build Parity, SVG XSS Guard & Tài s�
                     }
                 }
             }
-            assert.equal(
-                coreJsFiles.length,
-                22,
-                `Kỳ vọng đúng 22 tệp .js lõi nhưng tìm thấy ${coreJsFiles.length}: ${coreJsFiles.join(', ')}`
+            assert.ok(
+                coreJsFiles.length >= 23,
+                `Kỳ vọng ít nhất 23 tệp .js lõi (bao gồm daemon/cockpit_intel.js) nhưng tìm thấy ${coreJsFiles.length}: ${coreJsFiles.join(', ')}`
             );
+            assert.ok(coreJsFiles.includes('daemon/cockpit_intel.js'), 'Phải có phân hệ hợp nhất daemon/cockpit_intel.js');
 
             const testJsFiles = collectFilesRecursive(path.join(REPO_ROOT, 'tests'), 'tests').filter((rel) =>
                 rel.endsWith('.js')

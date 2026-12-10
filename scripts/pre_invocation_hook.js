@@ -31,6 +31,8 @@ const {
   readStdinJsonFast,
   parseHookInputSafe
 } = require('./persona_hint_sync');
+let cockpitIntel = null;
+try { cockpitIntel = require('../daemon/cockpit_intel'); } catch (_) {}
 
 const SAFE_CID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
 const OBSERVER_ONLY_HOOK_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostInvocation', 'Stop']);
@@ -783,6 +785,82 @@ function ensureDaemonAwakeQuick() {
   } catch (_) {}
 }
 
+function detectSwarmWorkerInfo(input, transcriptPath, rawCid) {
+  const isSys = (name) => (cockpitIntel && typeof cockpitIntel.isSystemSwarmWorkerName === 'function')
+    ? cockpitIntel.isSystemSwarmWorkerName(name)
+    : /^(?:monitor|narrator)(?:-\d+)?$/i.test(String(name || '').trim());
+
+  const explicit = String((input && (input.workerName || input.swarmWorkerName)) || '').trim();
+  const lastIn = String((input && input.lastUserInput) || '').trim();
+  const tagMatch = lastIn.match(/<swarm_worker\b[^>]*name=["']?([a-z0-9_-]+)["']?/i);
+  if (explicit || tagMatch) {
+    const wName = explicit || tagMatch[1];
+    return { isSwarmWorker: true, workerName: wName, isSystemWorker: isSys(wName) };
+  }
+  if (typeof transcriptPath === 'string' && transcriptPath) {
+    try {
+      const logsDir = path.dirname(path.resolve(transcriptPath));
+      if (path.basename(logsDir) === 'logs') {
+        const baseMsgDir = path.join(path.dirname(logsDir), 'messages');
+        for (const msgDir of [baseMsgDir, path.join(baseMsgDir, 'undelivered')]) {
+          if (!fs.existsSync(msgDir) || !fs.lstatSync(msgDir).isDirectory()) continue;
+          for (const f of fs.readdirSync(msgDir).filter((x) => x.endsWith('.json') && x !== 'read.json').slice(0, 24)) {
+            const fp = path.join(msgDir, f);
+            if (!isSafeLocalRegularFile(fp)) continue;
+            let m = null;
+            try { m = JSON.parse(fs.readFileSync(fp, 'utf8')); } catch (_) { continue; }
+            if (m && m.recipient === rawCid && String(m.sender || '').trim().toLowerCase() === 'coordinator') {
+              const wName = String(m.recipientName || m.workerName || m.role || 'worker').trim();
+              return { isSwarmWorker: true, workerName: wName, isSystemWorker: isSys(wName) };
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return { isSwarmWorker: false, workerName: '', isSystemWorker: false };
+}
+
+function readSwarmPersonaModeFromConfig() {
+  try {
+    const cfgPath = process.env.AGY_CONFIG_PATH
+      ? path.resolve(process.env.AGY_CONFIG_PATH)
+      : path.join(path.resolve(__dirname, '..'), 'theme_config.json');
+    const bakPath = process.env.AGY_BACKUP_CONFIG_PATH
+      ? path.resolve(process.env.AGY_BACKUP_CONFIG_PATH)
+      : path.join(os.homedir(), '.gemini', 'antigravity', 'custom_theme_backup.json');
+    const cfg = selectFreshestConfigObject([cfgPath, bakPath]);
+    if (cfg && ['off', 'visual_only', 'coordinator', 'micro_opt_in'].includes(String(cfg.swarmPersonaMode || ''))) {
+      return String(cfg.swarmPersonaMode);
+    }
+  } catch (_) {}
+  return 'visual_only';
+}
+
+function buildSwarmWorkerMicroStep(workerName, roleText, lang) {
+  const cls = (cockpitIntel && typeof cockpitIntel.classifySwarmWorkerRole === 'function')
+    ? cockpitIntel.classifySwarmWorkerRole(workerName, roleText)
+    : { category: 'builder', archetype: 'forger', systemLocked: false };
+  if (cls.systemLocked) return null;
+  const microByArch = {
+    sentinel: { vi: 'Ưu tiên bằng chứng kiểm thử & góc khuất.', en: 'Evidence-first verification lens.', ja: '実証重視の検証視点。' },
+    scout: { vi: 'Tóm lược phát hiện kèm trích dẫn chính xác.', en: 'Direct findings with exact references.', ja: '正確な根拠付きの調査要約。' },
+    architect: { vi: 'Gọn gàng, rõ ranh giới bàn giao.', en: 'Systems-first, crisp handoff focus.', ja: '構造重視・簡潔な引き継ぎ。' },
+    designer: { vi: 'Chuẩn thẩm mỹ, gọn rõ ràng.', en: 'Clean UI/visual craft focus.', ja: '簡潔なUI設計視点。' },
+    forger: { vi: 'Tập trung bản vá gọn sạch, chạy được ngay.', en: 'Clean minimal patch focus.', ja: '最小限で堅牢な実装。' },
+  };
+  const voicePack = microByArch[cls.archetype] || microByArch.forger;
+  const line = voicePack[lang] || voicePack.en;
+  return {
+    type: 'SYSTEM_MESSAGE',
+    content: [
+      `[AGY_PERSONA_SHIFT scope="swarm_worker" id="${cls.archetype}" mode="micro"]`,
+      `- Swarm Role (${workerName}): ${line}`,
+      '- Hard Lock: Keep @mention, [done], [checkpoint], #seq, code, diffs, JSON, and file paths 100% literal.'
+    ].join('\n')
+  };
+}
+
 async function main() {
   try {
     if (process.env.AGY_CHIBI_SIDECAR === '1') {
@@ -833,9 +911,27 @@ async function main() {
       return;
     }
     const transcriptPath = typeof input.transcriptPath === 'string' ? input.transcriptPath : '';
+    const swarmInfo = detectSwarmWorkerInfo(input, transcriptPath, rawCid);
     let kind = (prevState && prevState.kindResolved === true) ? 'main' : 'unknown';
     if (kind === 'unknown') {
-      kind = detectConversationKind(input, transcriptPath, rawCid);
+      kind = swarmInfo.isSwarmWorker ? 'swarm_worker' : detectConversationKind(input, transcriptPath, rawCid);
+      if (kind === 'swarm_worker') {
+        const swarmMode = readSwarmPersonaModeFromConfig();
+        const invNumSw = Number.isFinite(input.invocationNum) ? input.invocationNum : 0;
+        writeConversationState(stateFile, { isSubagent: true, isSwarmWorker: true, kindResolved: true, updatedAt: Date.now() });
+        if (swarmInfo.isSystemWorker || swarmMode !== 'micro_opt_in' || invNumSw > 0) {
+          process.stdout.write('{}\n');
+          return;
+        }
+        const hintSw = loadOrBootstrapHint();
+        if (hintSw && (hintSw.privacyShieldActive || hintSw.focusMode)) {
+          process.stdout.write('{}\n');
+          return;
+        }
+        const stepSw = buildSwarmWorkerMicroStep(swarmInfo.workerName, String(input.role || ''), normalizeUiLang(hintSw && hintSw.uiLang));
+        process.stdout.write((stepSw ? JSON.stringify({ injectSteps: [stepSw] }) : '{}') + '\n');
+        return;
+      }
       if (kind === 'subagent') {
         writeConversationState(stateFile, { isSubagent: true, kindResolved: true, updatedAt: Date.now() });
         process.stdout.write('{}\n');
@@ -896,6 +992,17 @@ async function main() {
 
       // Silent initialization at start of conversation
       const step = buildPersonaShiftStep(ctx, registry, false);
+      const swModeMain = readSwarmPersonaModeFromConfig();
+      if ((swModeMain === 'coordinator' || swModeMain === 'micro_opt_in') && cockpitIntel && typeof cockpitIntel.readNativeSwarmState === 'function') {
+        const brainDir = process.env.AGY_BRAIN_DIR
+          ? path.resolve(process.env.AGY_BRAIN_DIR)
+          : path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+        const swState = cockpitIntel.readNativeSwarmState(brainDir, rawCid);
+        if (swState.active && swState.workers.length > 0 && typeof step.content === 'string') {
+          const rosterLine = swState.workers.map((w) => `${w.name}=${w.archetype}`).join(', ');
+          step.content += `\n- Swarm Squad Roster (Coordinator narration): ${rosterLine}`;
+        }
+      }
       process.stdout.write(JSON.stringify({ injectSteps: [step] }) + '\n');
       return;
     }

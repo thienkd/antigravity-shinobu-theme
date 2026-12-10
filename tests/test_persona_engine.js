@@ -617,4 +617,30 @@ describe('F22 — Hệ thống Đồng bộ Tính cách Trụ Cột & Kiểm đ�
     );
     assert.deepEqual(sidecarPre, {}, 'Tiến trình Chibi Sidecar tuyệt đối không được bị tiêm [AGY_PERSONA_SHIFT] của trợ lý chính');
   });
+
+  it('F22-T1-12 [v4.0]: Swarm 3-Tier Persona Sync — Tầng A mặc định 0 token, Tầng C opt-in khóa @mention/[done]/#seq & loại trừ cứng monitor*/narrator*', () => {
+    const tmp = makeTempDir('agy-v40-swarm-tier-');
+    const cfgPath = path.join(tmp, 'theme_config.json');
+    const bakPath = path.join(tmp, 'bak.json');
+    const env = { AGY_CONFIG_PATH: cfgPath, AGY_BACKUP_CONFIG_PATH: bakPath, AGY_BRAIN_DIR: tmp };
+
+    // 1. Default Tier A (visual_only) -> 0 token on swarm worker
+    fs.writeFileSync(cfgPath, JSON.stringify({ themeName: '🦋 Trùng Trụ — Shinobu Kocho', aiPersonaMode: 'subtle', swarmPersonaMode: 'visual_only', uiLang: 'vi' }), 'utf8');
+    syncPersonaRuntimeHint({ themeName: '🦋 Trùng Trụ — Shinobu Kocho', aiPersonaMode: 'subtle', uiLang: 'vi' }, { rootDir: REPO_ROOT, configPath: cfgPath });
+    assert.deepEqual(runPreHook({ conversationId: 'sw-tier-a-1', workerName: 'verifier-1', invocationNum: 0, lastUserInput: 'Verify' }, env), {});
+
+    // 2. Opt-in Tier C (micro_opt_in) -> worker turn 0 gets micro directive; monitor/narrator STILL hard-blocked!
+    fs.writeFileSync(cfgPath, JSON.stringify({ themeName: '🦋 Trùng Trụ — Shinobu Kocho', aiPersonaMode: 'subtle', swarmPersonaMode: 'micro_opt_in', uiLang: 'vi' }), 'utf8');
+    const w0 = runPreHook({ conversationId: 'sw-tier-c-1', workerName: 'verifier-1', invocationNum: 0, lastUserInput: 'Verify' }, env);
+    assert.ok(Array.isArray(w0.injectSteps) && w0.injectSteps.length === 1);
+    assert.ok(w0.injectSteps[0].content.includes('scope="swarm_worker"') && w0.injectSteps[0].content.includes('@mention') && w0.injectSteps[0].content.includes('[done]'));
+
+    for (const sysWorker of ['monitor', 'monitor-1', 'narrator', 'narrator-2']) {
+      assert.deepEqual(
+        runPreHook({ conversationId: `sw-sys-${sysWorker}`, workerName: sysWorker, invocationNum: 0, lastUserInput: 'Watch' }, env),
+        {},
+        `${sysWorker} bắt buộc phải bị loại trừ cứng khỏi mọi tầng Swarm Persona`
+      );
+    }
+  });
 });

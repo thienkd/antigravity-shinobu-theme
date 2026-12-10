@@ -271,7 +271,7 @@ function main() {
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(outDir, 'themes', 'assets'), { recursive: true });
 
-  for (const dirName of ['daemon', 'engine', 'scripts', 'assets', 'skills', 'rules']) {
+  for (const dirName of ['daemon', 'engine', 'scripts', 'assets', 'skills', 'rules', 'sidecars']) {
     copyDirFiltered(path.join(REPO_ROOT, dirName), path.join(outDir, dirName));
   }
 
@@ -284,8 +284,8 @@ function main() {
   if (fs.existsSync(cleanPluginPath)) {
     const pJson = JSON.parse(fs.readFileSync(cleanPluginPath, 'utf8'));
     pJson.name = 'antigravity-clean-theme';
-    pJson.displayName = 'Antigravity Clean OKLCH Glass Theme Studio (MIT)';
-    pJson.description = '100% pure-MIT procedural OKLCH glassmorphic themes, 3D VFX kernel, and Zero-Dep MCP Controller for Google Antigravity IDE.';
+    pJson.displayName = 'Cockpit & Theme Studio (Pure MIT)';
+    pJson.description = '100% pure-MIT Agentic IDE Cockpit & 120fps OKLCH Glass Theme Studio: Context 4-bucket, Cache Hit %, 7d Quota Pace, 30d Heatmap, Zero-Git Pill, Swarm 3-Tier Sync & Zero-Dep MCP Controller.';
     pJson.homepage = 'https://github.com/thienkd/antigravity-clean-theme';
     pJson.repository = {
       type: 'git',

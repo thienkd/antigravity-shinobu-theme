@@ -386,6 +386,10 @@ async function startIsolatedDaemon({ initialTargetsFactory, withInitialTarget = 
 
     const daemonScript = path.join(daemonDir, 'theme_daemon.js');
     fs.copyFileSync(DAEMON_SRC_PATH, daemonScript);
+    const cockpitIntelSrc = path.join(REPO_ROOT, 'daemon', 'cockpit_intel.js');
+    if (fs.existsSync(cockpitIntelSrc)) {
+        fs.copyFileSync(cockpitIntelSrc, path.join(daemonDir, 'cockpit_intel.js'));
+    }
     const repoPersonasJson = path.join(path.resolve(__dirname, '..'), 'themes', 'personas.json');
     if (fs.existsSync(repoPersonasJson)) {
         fs.copyFileSync(repoPersonasJson, path.join(sandboxRoot, 'themes', 'personas.json'));
@@ -2439,6 +2443,75 @@ rl.on('line', (line) => {
                 4000
             );
             await ctx.cleanup();
+        });
+
+        it('F26-T1-01 [v4.0]: Unified Cockpit Intel (Zero-Git, Cache/Cost/Heatmap, 7d Pace, Native Swarm plan+view, /__analytics & /__export_md)', async () => {
+            const ci = require('../daemon/cockpit_intel');
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v40-intel-'));
+
+            // 1. Zero-Git repo + worktree + .agents/cockpit.json prod env guard
+            const repoA = path.join(tmp, 'billing');
+            fs.mkdirSync(path.join(repoA, '.git', 'rebase-merge'), { recursive: true });
+            fs.mkdirSync(path.join(repoA, '.agents'), { recursive: true });
+            fs.writeFileSync(path.join(repoA, '.git', 'HEAD'), 'ref: refs/heads/release/4.0\n');
+            fs.writeFileSync(path.join(repoA, '.agents', 'cockpit.json'), JSON.stringify({ env: 'prod' }));
+            const gA = ci.readGitContext(repoA);
+            assert.equal(gA.isGitRepo, true);
+            assert.equal(gA.branch, 'release/4.0');
+            assert.equal(gA.operation, 'rebase');
+            assert.equal(gA.envType, 'prod');
+
+            // 2. Cache drop alert, 7-day quota pacing & .agytheme v3.0 normalization
+            const cm = ci.computeCacheMetrics([
+                { inputTokens: 20000, cacheReadTokens: 18000, timestampMs: 1000 },
+                { inputTokens: 20000, cacheReadTokens: 1000, timestampMs: 25000 },
+            ]);
+            assert.equal(cm.cacheDropAlert, true);
+            const nowMs = Date.parse('2026-12-10T00:00:00Z');
+            const resetIso = new Date(nowMs + 3.5 * 86400_000).toISOString();
+            assert.equal(ci.computeWeeklyQuotaPacing({ windows: { geminiWeekly: { fraction: 0.22, resetTime: resetIso } } }, nowMs).status, 'burning_fast');
+            assert.equal(ci.computeWeeklyQuotaPacing({ windows: { geminiWeekly: { fraction: 0.65, resetTime: resetIso } } }, nowMs).status, 'ahead');
+            const packNorm = ci.normalizeAgyThemeV3Pack({ schema: 'agytheme/3.0', id: 'demo', name: 'Demo', themes: [{ id: 't1', name: 'T1', tokens: { primary: '#2dd4bf' } }] });
+            assert.equal(packNorm.ok, true);
+            assert.match(packNorm.pack.sha256, /^[a-f0-9]{64}$/);
+
+            // 3. E2E Daemon: Native /swarm plan.json+view.json synced into /__telemetry, /__analytics & /__export_md
+            const ctx = await startIsolatedDaemon({ extraEnv: { AGY_DISABLE_QUOTA_POLL: '1', AGY_OFFLINE_ONLY: '1' } });
+            await waitForInitialAttach(ctx, 'target-main');
+            const cid = '44444444-5555-4666-8777-888888888888';
+            ctx.writeTranscript(cid, [
+                { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: `Audit ${cid}`, input_tokens: 1200 },
+                { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon', content: 'Verified!', input_tokens: 10000, cache_read_tokens: 8000, output_tokens: 300 },
+            ]);
+            const sysDir = path.join(ctx.brainDir, cid, '.system_generated');
+            fs.mkdirSync(path.join(sysDir, 'swarm'), { recursive: true });
+            fs.mkdirSync(path.join(sysDir, 'swarm_view'), { recursive: true });
+            fs.writeFileSync(path.join(sysDir, 'swarm', 'plan.json'), JSON.stringify({ goal: 'Ship v4.0', groups: [{ id: 'g1', workers: ['verifier-1', 'monitor'] }] }));
+            fs.writeFileSync(path.join(sysDir, 'swarm_view', 'view.json'), JSON.stringify({ progress: 50, workers: [{ name: 'verifier-1', status: 'active', summary: 'Checking' }, { name: 'monitor', status: 'active' }] }));
+            fs.writeFileSync(path.join(ctx.brainDir, cid, 'task.md'), '- [x] Done\n- [ ] Next\n');
+
+            const tel = await rawHttpRequest({ port: ctx.assetPort, path: `/__telemetry?cid=${cid}`, headers: { 'X-Agy-Token': ctx.token } });
+            assert.equal(tel.status, 200);
+            const snap = tel.json();
+            assert.equal(snap.nativeSwarm.active, true);
+            assert.equal(snap.nativeSwarm.source, 'plan+view');
+            assert.ok(snap.activeSubagents.some((s) => s.role === 'verifier-1'), 'Native swarm worker phải đồng bộ vào activeSubagents (loại trừ monitor)');
+            assert.equal(snap.activeSubagents.some((s) => s.role === 'monitor'), false);
+            assert.equal(snap.checklist.done, 1);
+            assert.equal(snap.cache.hitPct, 80);
+
+            const an = await rawHttpRequest({ port: ctx.assetPort, path: '/__analytics', headers: { 'X-Agy-Token': ctx.token } });
+            assert.equal(an.status, 200);
+            assert.equal(an.json().analytics.heatmap.length, 30);
+
+            const exp = await rawHttpRequest({ port: ctx.assetPort, method: 'POST', path: '/__export_md', headers: { 'X-Agy-Token': ctx.token, 'Content-Type': 'application/json' }, body: JSON.stringify({ cid, redact: true }) });
+            assert.equal(exp.status, 200);
+            assert.equal(exp.json().ok, true);
+            assert.equal(exp.json().markdown.includes(cid), false);
+            assert.ok(exp.json().markdown.includes('[redacted-id]'));
+
+            await ctx.cleanup();
+            try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) {}
         });
     });
 });

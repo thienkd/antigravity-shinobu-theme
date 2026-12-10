@@ -1,0 +1,14 @@
+{
+  "command": "node",
+  "args": ["../../daemon/theme_daemon.js", "--sidecar"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Cockpit & Theme Studio",
+  "description": "Unified Antigravity 2.39+ Cockpit & 120fps Zero-Live-Blur Multiverse Theme Engine (Context 4-bucket, Cache Hit %, tok/s, 7d Quota Pace, Git Branch, Swarm 3-Tier & 3D VFX).",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

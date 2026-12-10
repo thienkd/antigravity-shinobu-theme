@@ -63,6 +63,10 @@ let DANGEROUS_KEYS = FALLBACK_DANGEROUS_KEYS;
 let syncPersonaRuntimeHint = null;
 let writeFileAtomicSync = null;
 let sanitizeWorkspaceProfilesStrict = null;
+let cockpitIntel = null;
+try {
+    cockpitIntel = require('./cockpit_intel');
+} catch (_) {}
 try {
     const personaSyncMod = require('../scripts/persona_hint_sync');
     syncPersonaRuntimeHint = personaSyncMod.syncPersonaRuntimeHint;
@@ -2209,6 +2213,60 @@ function getConversationSnapshot(rawCid) {
     if (hookActivity.mtimeMs) tracker.lastHookMtimeMs = hookActivity.mtimeMs;
     tracker.lastQuotaSeq = quotaState.seq;
 
+    // v4.0 Unified Cockpit Intelligence (Cache Hit %, Cost, 7d Quota Pace, Native Swarm plan.json+view.json, Checklist, Git Context)
+    const totalInputDenom = Math.max(tracker.inputTokens || 0, (tracker.inputTokens || 0) >= (tracker.cacheReadTokens || 0) ? (tracker.inputTokens || 0) : (tracker.inputTokens || 0) + (tracker.cacheReadTokens || 0));
+    const cacheHitRate = totalInputDenom > 0 ? Math.min(1, (tracker.cacheReadTokens || 0) / totalInputDenom) : 0;
+    const cacheSummary = {
+        hitRate: Number(cacheHitRate.toFixed(4)),
+        hitPct: Math.round(cacheHitRate * 100),
+        cacheReadTokens: tracker.cacheReadTokens || 0,
+        cacheDropAlert: false,
+    };
+    const weeklyPacing = cockpitIntel && typeof cockpitIntel.computeWeeklyQuotaPacing === 'function'
+        ? cockpitIntel.computeWeeklyQuotaPacing(quotaSnap)
+        : { available: false, remainingPct: 100, expectedRemainingPct: 100, deltaPct: 0, hoursToReset: 0, status: 'unknown' };
+    const sessionCostUsd = cockpitIntel && typeof cockpitIntel.estimateCostUsd === 'function'
+        ? cockpitIntel.estimateCostUsd({
+            model: resolvedModelName,
+            inputTokens: tracker.inputTokens || 0,
+            cacheReadTokens: tracker.cacheReadTokens || 0,
+            outputTokens: tracker.outputTokens || 0,
+        })
+        : 0;
+    const brainDirNow = resolveBrainDir();
+    const nativeSwarm = cockpitIntel && typeof cockpitIntel.readNativeSwarmState === 'function'
+        ? cockpitIntel.readNativeSwarmState(brainDirNow, cid)
+        : { active: false, goal: '', phase: '', progressPct: 0, groups: [], workers: [], source: 'none' };
+    const checklist = cockpitIntel && typeof cockpitIntel.parseChecklistProgress === 'function'
+        ? cockpitIntel.parseChecklistProgress(brainDirNow, cid)
+        : { available: false, done: 0, inProgress: 0, pending: 0, total: 0, pct: 0, items: [] };
+    const cfgForGit = readConfig();
+    const gitContext = cockpitIntel && typeof cockpitIntel.readGitContext === 'function' && cfgForGit && cfgForGit.activeWorkspacePath
+        ? cockpitIntel.readGitContext(cfgForGit.activeWorkspacePath)
+        : { isGitRepo: false, repoName: '', branch: '', detached: false, isWorktree: false, operation: '', envType: 'dev', envSource: 'default' };
+
+    // Sync Native Antigravity /swarm plan.json+view.json workers into Hashira Squad Raid HUD automatically
+    if (nativeSwarm.active && Array.isArray(nativeSwarm.workers)) {
+        const existingRoles = new Set(activeSubagents.map((a) => String(a.role || '').toLowerCase()));
+        for (const w of nativeSwarm.workers) {
+            if (!w || !w.name || w.systemLocked) continue;
+            const stLow = String(w.status || '').toLowerCase();
+            if (stLow === 'done' || stLow === 'completed') continue;
+            if (existingRoles.has(w.name.toLowerCase())) continue;
+            if (activeSubagents.length < MAX_ACTIVE_SUBAGENTS_TAILED) {
+                activeSubagents.push({
+                    cid: `swarm:${w.name}`,
+                    role: w.name,
+                    typeName: w.category || 'swarm',
+                    status: 'working',
+                    stepCount: w.progressPct || 1,
+                    lastTool: w.role || `${w.category} (${w.status})`,
+                    startedAt: now,
+                });
+            }
+        }
+    }
+
     const turnContextDelta = tracker.prevTurnContextTokens > 0
         ? Math.max(0, effectiveCtx - tracker.prevTurnContextTokens)
         : 0;
@@ -2226,6 +2284,12 @@ function getConversationSnapshot(rawCid) {
         contextBuckets,
         compactionCount: tracker.compactionCount || 0,
         compactionSavedTokens: tracker.compactionSavedTokens || 0,
+        cache: cacheSummary,
+        sessionCostUsd,
+        weeklyPacing,
+        nativeSwarm,
+        checklist,
+        git: gitContext,
         inputTokens: tracker.inputTokens,
         uncachedInputTokens: tracker.inputTokens,
         cacheReadTokens: tracker.cacheReadTokens,
@@ -3002,6 +3066,7 @@ async function getThemeUpdateStatus(opts = {}) {
     };
 
     if (
+        process.env.AGY_OFFLINE_ONLY === '1' ||
         process.env.AGY_DISABLE_UPDATE_CHECK === '1' ||
         (process.env.AGY_BRAIN_DIR && !force) ||
         (!force && cfg.checkUpdates === false) ||
@@ -3137,6 +3202,35 @@ async function handleV37ApiRequest(req, res, rawPathname, params, apiHeaders) {
         if (req.method !== 'POST') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
         const quota = await fetchAgyQuotaSafe({ force: true });
         return sendJson(200, { ok: true, quota });
+    }
+    if (rawPathname === '/__analytics') {
+        if (req.method !== 'GET') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        const cliBrainDir = process.env.ANTIGRAVITY_CLI_DATA_DIR
+            ? path.join(path.resolve(process.env.ANTIGRAVITY_CLI_DATA_DIR), 'brain')
+            : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+        const analytics = cockpitIntel && typeof cockpitIntel.aggregateUsageHistory === 'function'
+            ? cockpitIntel.aggregateUsageHistory({ desktopBrainDir: resolveBrainDir(), cliBrainDir, days: 30 })
+            : { days: 30, heatmap: [], models: [], sources: { desktopTokens: 0, cliTokens: 0 }, totalTokens: 0, totalCostUsd: 0 };
+        return sendJson(200, { ok: true, analytics });
+    }
+    if (rawPathname === '/__export_md') {
+        if (req.method !== 'POST') return sendJson(405, { ok: false, error: 'Method Not Allowed' });
+        try {
+            const body = await readSmallApiJsonBody(req, 4096);
+            const cidReq = String((body && body.cid) || '').trim().toLowerCase() || resolveLatestConversationId();
+            if (!cidReq || !cockpitIntel || typeof cockpitIntel.exportConversationMarkdown !== 'function') {
+                return sendJson(404, { ok: false, error: 'Conversation not found' });
+            }
+            const exported = cockpitIntel.exportConversationMarkdown(resolveBrainDir(), cidReq, { redact: !(body && body.redact === false) });
+            return sendJson(exported.ok ? 200 : 404, exported);
+        } catch (err) {
+            if (err && err.code === 'BODY_TOO_LARGE') {
+                return sendJson(413, { ok: false, error: 'Body too large' }, { Connection: 'close' }, () => {
+                    try { if (!req.destroyed && typeof req.destroy === 'function') req.destroy(); } catch (_) {}
+                });
+            }
+            return sendJson(400, { ok: false, error: 'Invalid JSON' });
+        }
     }
 }
 
@@ -3988,7 +4082,9 @@ function startAssetServer() {
                 rawPathname === '/__custom_quotes' ||
                 rawPathname === '/__update_status' ||
                 rawPathname === '/__update_dismiss' ||
-                rawPathname === '/__quota_refresh';
+                rawPathname === '/__quota_refresh' ||
+                rawPathname === '/__analytics' ||
+                rawPathname === '/__export_md';
             if (rawPathname === '/__telemetry' || rawPathname === '/__events' || isNpcEndpoint || isV37Endpoint) {
                 const originHdr = req.headers.origin;
                 if (!isOriginAllowedForApi(originHdr)) {

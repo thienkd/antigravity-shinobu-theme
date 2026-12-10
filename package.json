@@ -1,7 +1,7 @@
 {
   "name": "antigravity-shinobu-theme",
-  "version": "3.7.1",
-  "description": "Enterprise-hardened Live Wallpaper, 3D Breathing VFX, Hashira Subagent Swarm HUD, Bio-Acoustic WebAudio, Multiverse Theme Forge & Zero-Dep MCP Plugin for Google Antigravity IDE",
+  "version": "4.0.0",
+  "description": "Unified Antigravity 2.39+ Cockpit & 120fps Zero-Live-Blur 3D Theme Studio: SQLite 512K Context/Cache/tok-s/7d Quota Pacing/30d Heatmap/Zero-Git/Swarm 3-Tier/Markdown Export + Live2D/3D Breathing VFX & Zero-Dep MCP Plugin",
   "license": "MIT",
   "private": false,
   "repository": {
