@@ -2366,8 +2366,79 @@ rl.on('line', (line) => {
             assert.equal(qRefRes.status, 200);
             assert.equal(qRefRes.json().ok, true);
 
+            // Oversize POST /__update_dismiss -> 413 + Connection: close
+            const oversizeRes = await rawHttpRequest({
+                port: ctx.assetPort,
+                method: 'POST',
+                path: '/__update_dismiss',
+                headers: { 'X-Agy-Token': ctx.token, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version: '9.9.0', pad: 'X'.repeat(3000) }),
+            });
+            assert.equal(oversizeRes.status, 413);
+            assert.equal(oversizeRes.json().ok, false);
+
             await ctx.cleanup();
             try { fs.rmSync(tmpExtras, { recursive: true, force: true }); } catch (_) {}
+        });
+
+        it('F25-T1-02 [v3.7.1]: watchPayload SHA-256 dedup chống spurious reload & readSmallApiJsonBody giải phóng stream quá cỡ', async () => {
+            // 1. Unit tests cho shouldTriggerPayloadReload & readSmallApiJsonBody
+            const { EventEmitter } = require('node:events');
+            let rawSrc = fs.readFileSync(DAEMON_SRC_PATH, 'utf8').replace(/^#![^\r\n]*\r?\n/, '');
+            const bootMarkerIdx = rawSrc.lastIndexOf('acquirePidLock();');
+            assert.ok(bootMarkerIdx > 0);
+            const libSrc =
+                rawSrc.slice(0, bootMarkerIdx) +
+                '\nmodule.exports = { shouldTriggerPayloadReload, readSmallApiJsonBody };\n';
+            const sandboxMod = { exports: {} };
+            const fn = vm.runInThisContext(`(function(require, module, exports, __filename, __dirname) {\n${libSrc}\n})`, {
+                filename: DAEMON_SRC_PATH,
+            });
+            fn(require, sandboxMod, sandboxMod.exports, DAEMON_SRC_PATH, path.dirname(DAEMON_SRC_PATH));
+            const h = sandboxMod.exports;
+
+            assert.equal(h.shouldTriggerPayloadReload('', ''), false);
+            assert.equal(h.shouldTriggerPayloadReload('abc123', ''), false);
+            assert.equal(h.shouldTriggerPayloadReload('abc123', 'abc123'), false);
+            assert.equal(h.shouldTriggerPayloadReload('abc123', 'def456'), true);
+            assert.equal(h.shouldTriggerPayloadReload('', 'abc123'), true);
+
+            const fakeReq = new EventEmitter();
+            fakeReq.headers = {};
+            fakeReq.paused = false;
+            fakeReq.destroyed = false;
+            fakeReq.pause = () => { fakeReq.paused = true; };
+            fakeReq.destroy = () => { fakeReq.destroyed = true; };
+            const p = h.readSmallApiJsonBody(fakeReq, 32);
+            fakeReq.emit('data', Buffer.from('A'.repeat(20)));
+            fakeReq.emit('data', Buffer.from('B'.repeat(25)));
+            fakeReq.emit('data', Buffer.from('C'.repeat(25)));
+            fakeReq.emit('end');
+            await assert.rejects(p, (err) => err && err.code === 'BODY_TOO_LARGE');
+            assert.equal(fakeReq.paused, true, 'readSmallApiJsonBody phải dừng luồng ngay khi vượt giới hạn');
+            await sleep(200);
+            assert.equal(fakeReq.destroyed, true, 'readSmallApiJsonBody phải tự destroy stream nếu caller không đóng');
+
+            // 2. E2E: ghi lại nguyên văn theme_payload.js (cùng SHA-256) -> 0 lần reinject; đổi nội dung -> 1 lần reinject
+            const ctx = await startIsolatedDaemon();
+            await waitForInitialAttach(ctx, 'target-main');
+            ctx.mockCdp.clearEvents();
+
+            const unchangedPayload = fs.readFileSync(ctx.payloadPath, 'utf8');
+            fs.writeFileSync(ctx.payloadPath, unchangedPayload, 'utf8');
+            await sleep(500);
+            assert.equal(
+                ctx.mockCdp.countMethod('target-main', 'Runtime.evaluate'),
+                0,
+                'Ghi đè dist/theme_payload.js với nội dung y hệt (SHA-256 không đổi) không được kích hoạt spurious hot-reload'
+            );
+
+            fs.writeFileSync(ctx.payloadPath, '/* v3.7.1 changed */ globalThis.__AGY_SHA_CHANGE__ = 1;\n', 'utf8');
+            await waitFor(
+                () => ctx.mockCdp.countMethod('target-main', 'Runtime.evaluate', (p) => String(p.expression).includes('__AGY_SHA_CHANGE__')) >= 1,
+                4000
+            );
+            await ctx.cleanup();
         });
     });
 });

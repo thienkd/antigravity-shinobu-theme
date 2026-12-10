@@ -2906,7 +2906,7 @@ function getCurrentPluginVersion() {
             return pkg.version.trim();
         }
     } catch (_) {}
-    return '3.7.0';
+    return '3.7.1';
 }
 
 function readUpdateCacheSafe() {
@@ -3044,36 +3044,67 @@ function dismissThemeUpdateVersion(version) {
 function readSmallApiJsonBody(req, maxBytes = 4096) {
     return new Promise((resolve, reject) => {
         let total = 0;
+        let settled = false;
         const chunks = [];
+        const finish = (err, val) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve(val);
+        };
+        const rejectOversize = () => {
+            chunks.length = 0;
+            const err = new Error('Body too large');
+            err.code = 'BODY_TOO_LARGE';
+            if (typeof req.pause === 'function') {
+                try { req.pause(); } catch (_) {}
+            }
+            finish(err);
+            const t = setTimeout(() => {
+                try {
+                    if (!req.destroyed && typeof req.destroy === 'function') req.destroy();
+                } catch (_) {}
+            }, 150);
+            if (typeof t.unref === 'function') t.unref();
+        };
+        const declaredLen = req && req.headers ? Number(req.headers['content-length']) : NaN;
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            rejectOversize();
+            return;
+        }
         req.on('data', (chunk) => {
+            if (settled) return;
             total += chunk.length;
             if (total > maxBytes) {
-                reject(new Error('Body too large'));
+                rejectOversize();
                 return;
             }
             chunks.push(chunk);
         });
         req.on('end', () => {
+            if (settled) return;
             try {
                 const raw = Buffer.concat(chunks).toString('utf8').trim();
-                resolve(raw ? stripProtoKeys(JSON.parse(raw)) : {});
+                finish(null, raw ? stripProtoKeys(JSON.parse(raw)) : {});
             } catch (err) {
-                reject(err);
+                finish(err);
             }
         });
-        req.on('error', reject);
+        req.on('error', (err) => finish(err));
     });
 }
 
 async function handleV37ApiRequest(req, res, rawPathname, params, apiHeaders) {
-    const sendJson = (status, obj) => {
+    const sendJson = (status, obj, extraHeaders, onEnd) => {
+        if (res.writableEnded || res.destroyed) return;
         const body = JSON.stringify(obj);
         res.writeHead(status, {
             ...apiHeaders,
+            ...(extraHeaders || {}),
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Length': Buffer.byteLength(body),
         });
-        res.end(body);
+        res.end(body, onEnd);
     };
 
     if (rawPathname === '/__custom_quotes') {
@@ -3091,7 +3122,14 @@ async function handleV37ApiRequest(req, res, rawPathname, params, apiHeaders) {
             const body = await readSmallApiJsonBody(req, 2048);
             const ok = dismissThemeUpdateVersion(body && body.version);
             return sendJson(ok ? 200 : 400, { ok });
-        } catch (_) {
+        } catch (err) {
+            if (err && err.code === 'BODY_TOO_LARGE') {
+                return sendJson(413, { ok: false, error: 'Body too large' }, { Connection: 'close' }, () => {
+                    try {
+                        if (!req.destroyed && typeof req.destroy === 'function') req.destroy();
+                    } catch (_) {}
+                });
+            }
             return sendJson(400, { ok: false });
         }
     }
@@ -3620,6 +3658,10 @@ function readJsonRequestBody(req, maxBytes) {
             total += chunk.length;
             if (total > maxBytes) {
                 done = true;
+                chunks.length = 0;
+                if (typeof req.pause === 'function') {
+                    try { req.pause(); } catch (_) {}
+                }
                 reject(new Error('payload_too_large'));
                 return;
             }
@@ -5359,6 +5401,22 @@ async function scanPages() {
 
 let payloadWatcher = null;
 let payloadWatchRetryTimer = null;
+let lastWatchedPayloadHash = '';
+
+function computePayloadFileHash(filePath = PAYLOAD_PATH) {
+    try {
+        if (!fs.existsSync(filePath)) return '';
+        return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    } catch (_) {
+        return '';
+    }
+}
+
+function shouldTriggerPayloadReload(prevHash, nextHash) {
+    if (!nextHash || typeof nextHash !== 'string') return false;
+    if (prevHash && prevHash === nextHash) return false;
+    return true;
+}
 
 function watchPayload() {
     clearTimeout(payloadWatchRetryTimer);
@@ -5368,10 +5426,14 @@ function watchPayload() {
         if (!fs.existsSync(DIST_DIR)) {
             fs.mkdirSync(DIST_DIR, { recursive: true });
         }
+        lastWatchedPayloadHash = computePayloadFileHash();
         payloadWatcher = fs.watch(DIST_DIR, (_eventType, filename) => {
             if (filename && filename !== 'theme_payload.js') return;
             clearTimeout(reloadTimer);
             reloadTimer = setTimeout(() => {
+                const nextHash = computePayloadFileHash();
+                if (!shouldTriggerPayloadReload(lastWatchedPayloadHash, nextHash)) return;
+                lastWatchedPayloadHash = nextHash;
                 log('Detected dist/theme_payload.js update; hot-reloading verified pages.');
                 for (const s of sessions.values()) {
                     if (s.verified) s.reinject();

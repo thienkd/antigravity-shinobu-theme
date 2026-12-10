@@ -95,6 +95,20 @@ const ROOT_DIR = CODE_ROOT;
 const THEMES_FILE = path.join(CODE_ROOT, 'themes', 'themes.json');
 const PERSONAS_REGISTRY_FILE = path.join(CODE_ROOT, 'themes', 'personas.json');
 const PLUGIN_MANIFEST_FILE = path.join(CODE_ROOT, 'plugin.json');
+const PACKAGE_JSON_FILE = path.join(CODE_ROOT, 'package.json');
+
+function readPluginVersion() {
+  for (const manifestPath of [PACKAGE_JSON_FILE, PLUGIN_MANIFEST_FILE]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch (_) {}
+  }
+  return '3.7.1';
+}
+const PLUGIN_VERSION = readPluginVersion();
 const PID_FILE = process.env.AGY_PID_FILE || path.join(CODE_ROOT, 'daemon.pid');
 const CONFIG_FILE = process.env.AGY_CONFIG_PATH || path.join(CODE_ROOT, 'theme_config.json');
 const BACKUP_CONFIG_FILE =
@@ -1423,7 +1437,7 @@ const STUDIO_APP_TEMPLATE = String.raw`<!DOCTYPE html>
 
   rpcSend('ui/initialize', {
     protocolVersion: '2026-01-26',
-    appInfo: { name: 'Antigravity Theme Studio', version: '3.0.0' },
+    appInfo: { name: 'Antigravity Theme Studio', version: ${JSON.stringify(PLUGIN_VERSION)} },
     appCapabilities: {}
   }).then((initRes) => {
     if (initRes && initRes.hostContext && initRes.hostContext.styles) {
@@ -1916,7 +1930,7 @@ async function dispatchRpcRequest(msg) {
             },
             serverInfo: {
               name: isCleanEditionRuntime() ? 'antigravity-clean-theme-controller' : 'antigravity-shinobu-theme-controller',
-              version: '3.0.0'
+              version: PLUGIN_VERSION
             }
           }
         });

@@ -618,5 +618,62 @@ describe('F16 (R2) — Kiểm thử tĩnh, Build Parity, SVG XSS Guard & Tài s�
             assert.equal(hashJs, hashPy, `SHA-256 --inline-all không khớp: JS=${hashJs} vs PY=${hashPy}`);
             assert.ok(fs.statSync(outJs).size > 1024 * 1024, 'Bản --inline-all phải nhúng đầy đủ tài sản (> 1MB)');
         });
+
+        it('F16-T3-03 [v3.7.1]: LICENSE thuần MIT, package/plugin đồng bộ version & Antigravity Feature Radar diff chính xác (offline)', () => {
+            const licText = fs.readFileSync(path.join(REPO_ROOT, 'LICENSE'), 'utf8').trim();
+            assert.ok(licText.startsWith('MIT License\n'), 'LICENSE phải bắt đầu bằng tiêu đề chuẩn SPDX "MIT License"');
+            assert.equal(licText.includes('IMPORTANT NOTICE REGARDING ARTWORK'), false, 'LICENSE không được nối thêm đoạn miễn trừ fan-art làm hỏng nhận diện MIT của GitHub (đặt ở NOTICE)');
+
+            const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+            const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
+            assert.equal(pkg.version, plugin.version, 'package.json và plugin.json phải khớp phiên bản');
+
+            const radarScriptPath = path.join(REPO_ROOT, '.github', 'scripts', 'agy_radar.js');
+            const radarStatePath = path.join(REPO_ROOT, '.github', 'agy_radar_state.json');
+            const radarWorkflowPath = path.join(REPO_ROOT, '.github', 'workflows', 'agy-radar.yml');
+            assert.equal(fs.existsSync(radarScriptPath), true, 'Thiếu .github/scripts/agy_radar.js');
+            assert.equal(fs.existsSync(radarStatePath), true, 'Thiếu .github/agy_radar_state.json');
+            assert.equal(fs.existsSync(radarWorkflowPath), true, 'Thiếu .github/workflows/agy-radar.yml');
+
+            execFileSync(process.execPath, ['--check', radarScriptPath], { cwd: REPO_ROOT, stdio: 'pipe', windowsHide: true });
+
+            const savedState = JSON.parse(fs.readFileSync(radarStatePath, 'utf8'));
+            assert.equal(savedState.schemaVersion, 1);
+            assert.ok(savedState.products && savedState.products.hub && savedState.products.hub.version);
+            assert.ok(savedState.docs && savedState.docs.hooks && savedState.docs.hooks.sha);
+
+            const radar = require(radarScriptPath);
+            const snapSame = { state: savedState, highlightsByProduct: {} };
+            const diffNone = radar.diffRadarSnapshots(savedState, snapSame);
+            assert.equal(diffNone.hasChanges, false);
+            assert.equal(diffNone.fingerprint, '');
+
+            const mockNext = radar.extractSnapshot(
+                {
+                    contentHash: 'sha256:next',
+                    latest: {
+                        hub: { version: '2.40.0', date: '2026-12-15', url: '/docs/changelog/?tab=hub#rel-hub-2.40.0', highlights: ['Added new sidebar hook API'] },
+                    },
+                },
+                {
+                    contentHash: 'sha256:li-next',
+                    docs: [
+                        { id: 'hooks', title: 'Hooks', sha: 'newsha9999', bytes: 24000, url: '/docs/hooks/', markdownUrl: '/docs/hooks.md' },
+                    ],
+                }
+            );
+            const diffChanged = radar.diffRadarSnapshots(savedState, mockNext);
+            assert.equal(diffChanged.hasChanges, true);
+            assert.equal(diffChanged.productUpdates.length, 1);
+            assert.equal(diffChanged.productUpdates[0].toVersion, '2.40.0');
+            assert.equal(diffChanged.docUpdates.length, 1);
+            assert.equal(diffChanged.docUpdates[0].id, 'hooks');
+            assert.match(diffChanged.fingerprint, /^[a-f0-9]{16}$/);
+
+            const md = radar.renderRadarIssueMarkdown(diffChanged, mockNext);
+            assert.ok(md.includes(`<!-- agy-radar-fingerprint:${diffChanged.fingerprint} -->`));
+            assert.ok(md.includes('2.40.0'));
+            assert.ok(md.includes('https://antigravity.google/docs/hooks.md'));
+        });
     });
 });

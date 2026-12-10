@@ -747,7 +747,9 @@ describe('F22 — Bộ Kiểm Thử 3 Tầng: Antigravity Theme Studio MCP App &
         env
       );
 
+      const expectedPkgVer = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version;
       assert.equal(res[0].result.protocolVersion, '2026-01-26', 'Phải đàm phán trực tiếp bản 2026-01-26 của Antigravity Host');
+      assert.equal(res[0].result.serverInfo.version, expectedPkgVer, 'MCP serverInfo.version phải đồng bộ động với package.json');
       assert.equal(res[1].result.protocolVersion, '2025-06-18', 'Bản lạ phải fallback an toàn về 2025-06-18');
 
       const studioTool = res[2].result.tools.find((t) => t.name === 'open_theme_studio');
@@ -804,8 +806,10 @@ describe('F22 — Bộ Kiểm Thử 3 Tầng: Antigravity Theme Studio MCP App &
 
       const activeBtn = vmApp.elementsById.get('themes-grid').children.find((b) => b.getAttribute('aria-pressed') === 'true');
       assert.ok(activeBtn && activeBtn.textContent.includes('Rengoku'), 'Thẻ Rengoku phải được đánh dấu active');
+      const expectedPkgVer = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version;
       assert.equal(vmApp.postedToParent[0].msg.method, 'ui/initialize', 'App phải lập tức gửi ui/initialize lên Host');
       assert.equal(vmApp.postedToParent[0].msg.params.protocolVersion, '2026-01-26');
+      assert.equal(vmApp.postedToParent[0].msg.params.appInfo.version, expectedPkgVer, 'Studio appInfo.version phải đồng bộ động với package.json');
     });
   });
 

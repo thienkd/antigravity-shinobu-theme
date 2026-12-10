@@ -7,7 +7,16 @@
  */
 
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
+
+function readPackageVersion() {
+    try {
+        const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+        if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+    } catch (_) {}
+    return '3.7.1';
+}
 
 const SUITES = [
     'test_static_r2.js',
@@ -27,8 +36,9 @@ const SUITES = [
 
 function main() {
     const startMs = Date.now();
+    const version = readPackageVersion();
     console.log('======================================================================');
-    console.log(' KIỂM THỬ TOÀN DIỆN ANTIGRAVITY CUSTOM THEME v3.0 (CHẾ ĐỘ TUẦN TỰ)');
+    console.log(` KIỂM THỬ TOÀN DIỆN ANTIGRAVITY CUSTOM THEME v${version} (CHẾ ĐỘ TUẦN TỰ)`);
     console.log('======================================================================');
 
     let passedSuites = 0;
